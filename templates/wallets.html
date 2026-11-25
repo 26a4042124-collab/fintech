@@ -550,12 +550,21 @@
               </div>
             </label>
             <label class="ob-scope-item">
-              <input type="checkbox" id="ob-scope-ai" checked>
-              <div>
-                <strong>Phân tích AI PFM (analyze_ai)</strong>
-                <small>Đánh giá sức khỏe tài chính &amp; cảnh báo chi tiêu đêm</small>
-              </div>
-            </label>
+            <input type="checkbox" id="ob-scope-ai">
+            <div>
+              <strong>Phân tích AI PFM (analyze_ai)</strong>
+              <small>Đánh giá sức khỏe tài chính &amp; cảnh báo chi tiêu đêm</small>
+            </div>
+          </label>
+
+          <!-- GĐ3 - Bổ sung quyền thanh toán PIS -->
+          <label class="ob-scope-item">
+            <input type="checkbox" id="ob-scope-pis">
+            <div>
+              <strong>Khởi tạo thanh toán PIS (Auto-Save)</strong>
+              <small>Cho phép trích 20% thu nhập hoặc tiết kiệm Round-up vào hũ mục tiêu thông qua xác thực SmartOTP 6 số.</small>
+            </div>
+          </label>
           </div>
 
           <!-- Mandatory Legal Commitment Box (Nghị định 13) -->
@@ -1875,10 +1884,21 @@ async function submitOpenBankingConnect() {
   }
 
   const scopes = [];
-  if (document.getElementById('ob-scope-bal')?.checked) scopes.push('read_balance');
-  if (document.getElementById('ob-scope-txns')?.checked) scopes.push('read_transactions');
-  if (document.getElementById('ob-scope-ai')?.checked) scopes.push('analyze_ai');
 
+if (document.getElementById('ob-scope-bal')?.checked)
+    scopes.push('read_balance');
+
+if (document.getElementById('ob-scope-txns')?.checked)
+    scopes.push('read_transactions');
+
+if (document.getElementById('ob-scope-ai')?.checked)
+    scopes.push('analyze_ai');
+
+// GĐ3 - Quyền thanh toán PIS Auto-Save
+if (document.getElementById('ob-scope-pis')?.checked)
+    scopes.push('initiate_payment');
+
+console.log("GĐ3 - Frontend scopes:", scopes);
   try {
     const res = await fetch('/api/open-banking/connect', {
       method: 'POST',

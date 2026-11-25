@@ -216,6 +216,194 @@
     .goal-progress-card { background:var(--bg-card);border:1px solid var(--border);border-radius:16px;padding:14px;box-shadow:var(--shadow-sm); }
   </style>
 </div>
+
+<!-- GĐ3 - OPEN BANKING PIS AUTOSAVE -->
+
+<div id="pis-autosave-panel" class="pis-panel">
+
+    <h3>Tiết kiệm tự động - Auto-Save</h3>
+
+    <p>
+        Tiết kiệm thông minh qua Open Banking PIS
+        và xác thực SmartOTP.
+    </p>
+
+    <div class="pis-field">
+
+        <label>Phương thức tiết kiệm</label>
+
+        <select id="pis-method">
+            <option value="auto_save">
+                Trích 20% thu nhập tháng
+            </option>
+
+            <option value="round_up">
+                Tiết kiệm tiền lẻ Round-up
+            </option>
+        </select>
+
+    </div>
+
+    <div class="pis-field">
+
+        <label>Tài khoản ngân hàng nguồn</label>
+
+        <select id="pis-wallet">
+            <option value="">
+                Chọn tài khoản ngân hàng
+            </option>
+        </select>
+
+    </div>
+
+    <div class="pis-field">
+
+        <label>Hũ mục tiêu</label>
+
+        <select id="pis-goal">
+            <option value="">
+                Chọn hũ mục tiêu
+            </option>
+        </select>
+
+    </div>
+
+    <button
+        type="button"
+        class="pis-button"
+        onclick="createPISPayment()">
+
+        Tạo lệnh tiết kiệm
+
+    </button>
+
+</div>
+
+<!-- XÁC THỰC SMART OTP -->
+
+<div id="pis-otp-box"
+     class="pis-panel"
+     style="display:none;">
+
+    <h3>Xác thực SmartOTP</h3>
+
+    <p id="pis-payment-summary"></p>
+
+    <p>
+        Vui lòng nhập mã SmartOTP gồm 6 chữ số.
+        Mã có hiệu lực trong 5 phút.
+    </p>
+
+    <input
+        type="text"
+        id="pis-otp"
+        maxlength="6"
+        inputmode="numeric"
+        autocomplete="one-time-code"
+        placeholder="Nhập OTP 6 số"
+    >
+
+    <button
+        type="button"
+        class="pis-button"
+        onclick="confirmPISPayment()">
+
+        Xác nhận giao dịch
+
+    </button>
+
+    <button
+        type="button"
+        class="pis-cancel"
+        onclick="cancelPISPayment()">
+
+        Hủy bỏ
+
+    </button>
+
+</div>
+
+<style>
+
+    .pis-panel {
+        padding: 24px;
+        margin-top: 24px;
+        border-radius: 16px;
+        background: #111827;
+        border: 1px solid #374151;
+        color: #ffffff;
+    }
+
+    .pis-panel h3 {
+        margin-bottom: 12px;
+        color: #FF6B35;
+        font-size: 20px;
+    }
+
+    .pis-panel p {
+        color: #9ca3af;
+        margin-bottom: 16px;
+    }
+
+    .pis-field {
+        margin-bottom: 16px;
+    }
+
+    .pis-field label {
+        display: block;
+        margin-bottom: 8px;
+        font-weight: 600;
+    }
+
+    .pis-field select,
+    #pis-otp {
+        width: 100%;
+        padding: 12px;
+        border-radius: 8px;
+        background: #1f2937;
+        border: 1px solid #4b5563;
+        color: white;
+        box-sizing: border-box;
+    }
+
+    .pis-button {
+        padding: 12px 20px;
+        background: #FF6B35;
+        color: white;
+        border: none;
+        border-radius: 8px;
+        font-weight: bold;
+        cursor: pointer;
+    }
+
+    .pis-button:hover {
+        background: #e85a25;
+    }
+
+    .pis-button:disabled {
+        opacity: 0.5;
+        cursor: not-allowed;
+    }
+
+    .pis-cancel {
+        padding: 12px 20px;
+        background: #374151;
+        color: white;
+        border: none;
+        border-radius: 8px;
+        cursor: pointer;
+    }
+
+    #pis-otp {
+        font-size: 24px;
+        letter-spacing: 8px;
+        text-align: center;
+        margin-bottom: 16px;
+    }
+
+</style>
+
+
 {% endblock %}
 
 {% block scripts %}
@@ -359,5 +547,264 @@ function applyDynamicGoalColors() {
 }
 document.addEventListener('DOMContentLoaded', applyDynamicGoalColors);
 document.getElementById('btn-add-goal')?.addEventListener('click', openAddGoalModal);
+// =====================================================
+// GĐ3 - LẤY DANH SÁCH TÀI KHOẢN OPEN BANKING
+// =====================================================
+
+async function loadPISWallets() {
+
+    const walletSelect = document.getElementById("pis-wallet");
+
+    try {
+
+        const response = await fetch("/api/wallets");
+
+        const data = await response.json();
+
+        if (!response.ok || !data.success) {
+            return;
+        }
+
+        walletSelect.innerHTML =
+            '<option value="">Chọn tài khoản ngân hàng</option>';
+
+        const bankWallets = data.wallets.filter(wallet =>
+            wallet.wallet_type === "BANK" &&
+            wallet.connection_status === "CONNECTED" &&
+            wallet.consentId
+        );
+
+        bankWallets.forEach(wallet => {
+
+            const option = document.createElement("option");
+
+            option.value = wallet.id;
+
+            option.textContent =
+                wallet.wallet_name + " - " +
+                Number(wallet.currentBalance)
+                    .toLocaleString("vi-VN") + "đ";
+
+            walletSelect.appendChild(option);
+
+        });
+
+    } catch (error) {
+
+        console.error("Lỗi tải tài khoản PIS:", error);
+
+    }
+
+}
+
+document.addEventListener("DOMContentLoaded", loadPISWallets);
+
+// =====================================================
+// GĐ3 - LẤY DANH SÁCH HŨ MỤC TIÊU
+// =====================================================
+
+async function loadPISGoals() {
+
+    const goalSelect = document.getElementById("pis-goal");
+
+    try {
+
+        const response = await fetch("/api/goals");
+
+        const data = await response.json();
+
+        if (!response.ok || data.success === false) {
+            return;
+        }
+
+       goalSelect.innerHTML = `
+    <option value="" disabled selected>Chọn hũ mục tiêu</option>
+    <option value="new_goal">＋ Thêm mới hũ mục tiêu</option>
+`;
+        const goals = Array.isArray(data)
+            ? data
+            : data.goals || [];
+
+        goals.forEach(goal => {
+
+            const option = document.createElement("option");
+
+            option.value = goal.id;
+
+            option.textContent = goal.goal_name || goal.name;
+
+            goalSelect.appendChild(option);
+
+        });
+
+    } catch (error) {
+
+        console.error("Lỗi tải hũ mục tiêu:", error);
+
+    }
+
+}
+
+document.addEventListener("DOMContentLoaded", loadPISGoals);
+
+// =====================================================
+// GĐ3 - LẤY DANH SÁCH HŨ MỤC TIÊU
+// =====================================================
+
+async function loadPISGoals() {
+
+    const goalSelect = document.getElementById("pis-goal");
+
+    try {
+
+        const response = await fetch("/api/goals");
+
+        const data = await response.json();
+
+        if (!response.ok || !Array.isArray(data.goals)) {
+            return;
+        }
+
+        goalSelect.innerHTML = `
+            <option value="" disabled selected>Chọn hũ mục tiêu</option>
+            <option value="new_goal">+ Thêm mới hũ mục tiêu</option>
+        `;
+        data.goals.forEach(goal => {
+
+            const option = document.createElement("option");
+
+            option.value = goal.id;
+
+            option.textContent =
+                goal.goal_name + " - " +
+                Number(goal.current_amount)
+                    .toLocaleString("vi-VN") + "đ";
+
+            goalSelect.appendChild(option);
+
+        });
+
+    } catch (error) {
+
+        console.error("Lỗi tải hũ mục tiêu:", error);
+
+    }
+
+}
+
+document.addEventListener("DOMContentLoaded", loadPISGoals);
+
+// GĐ3 - Thêm mới hũ mục tiêu
+
+document.getElementById("pis-goal")
+    .addEventListener("change", function () {
+
+        if (this.value === "new_goal") {
+
+            openAddGoalModal();
+
+            this.value = "";
+
+        }
+
+    });
+
+// =====================================================
+// GĐ3 - KHỞI TẠO LỆNH THANH TOÁN PIS
+// =====================================================
+
+let currentPISPaymentId = null;
+
+async function createPISPayment() {
+
+    const method = document.getElementById("pis-method").value;
+    const walletId = document.getElementById("pis-wallet").value;
+    const goalId = document.getElementById("pis-goal").value;
+
+    // 1. Kiểm tra tài khoản nguồn
+    if (!walletId) {
+        alert("Vui lòng chọn tài khoản ngân hàng nguồn.");
+        return;
+    }
+
+    // 2. Kiểm tra hũ mục tiêu
+    if (!goalId || goalId === "new_goal") {
+        alert("Vui lòng chọn hũ mục tiêu.");
+        return;
+    }
+
+    const button = document.querySelector(
+        '#pis-autosave-panel .pis-button'
+    );
+
+    button.disabled = true;
+    button.textContent = "Đang tạo lệnh...";
+
+    try {
+
+        // 3. Gửi yêu cầu đến backend
+        const response = await fetch("/api/pis/create", {
+
+            method: "POST",
+
+            headers: {
+                "Content-Type": "application/json"
+            },
+
+            body: JSON.stringify({
+                method: method,
+                wallet_id: walletId,
+                goal_id: goalId
+            })
+
+        });
+
+        const data = await response.json();
+
+        // 4. Kiểm tra kết quả
+        if (!response.ok || !data.success) {
+
+            alert(data.message || "Không thể tạo lệnh.");
+            return;
+
+        }
+
+        // 5. Lưu mã lệnh thanh toán
+        currentPISPaymentId = data.payment_id;
+
+        // 6. Hiển thị thông tin giao dịch
+        document.getElementById("pis-payment-summary")
+            .textContent =
+                "Tài khoản: " + data.wallet_name +
+                " | Hũ mục tiêu: " + data.goal_name +
+                " | Số tiền: " +
+                Number(data.amount).toLocaleString("vi-VN") +
+                "đ";
+
+        // 7. Hiển thị giao diện SmartOTP
+        document.getElementById("pis-otp-box")
+            .style.display = "block";
+
+        document.getElementById("pis-otp").value = "";
+
+        document.getElementById("pis-otp-box")
+            .scrollIntoView({ behavior: "smooth" });
+
+        document.getElementById("pis-otp").focus();
+
+    } catch (error) {
+
+        console.error("Lỗi tạo lệnh PIS:", error);
+
+        alert("Không thể tạo lệnh. Vui lòng kiểm tra hệ thống.");
+
+    } finally {
+
+        button.disabled = false;
+        button.textContent = "Tạo lệnh tiết kiệm";
+
+    }
+
+}
 </script>
 {% endblock %}

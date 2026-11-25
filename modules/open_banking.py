@@ -364,10 +364,30 @@ def simulate_bank_connection(bank_id, account_no=None, custom_balance=None, scop
     default_scopes = {
         "read_balance": True,
         "read_transactions": True,
-        "analyze_ai": True
+        "analyze_ai": True,
+        "initiate_payment": False
     }
-    if isinstance(scopes, dict):
-        default_scopes.update(scopes)
+
+    
+   # Xử lý khi frontend gửi quyền dưới dạng danh sách
+    if isinstance(scopes, list):
+        default_scopes = {
+            key: key in scopes
+            for key in default_scopes
+        }
+
+    # Xử lý khi frontend gửi quyền dưới dạng dictionary
+    elif isinstance(scopes, dict):
+        default_scopes = {
+            key: scopes.get(key, False) is True
+            for key in default_scopes
+        }
+
+    # Chuyển thành danh sách quyền để tương thích SQLite
+    granted_scopes = [
+        key for key, enabled in default_scopes.items()
+        if enabled
+    ]
 
     consent_id = f"CONSENT_{provider['id']}_{int(time.time())}"
 
@@ -410,3 +430,38 @@ def simulate_bank_connection(bank_id, account_no=None, custom_balance=None, scop
         "wallet": wallet_obj,
         "provider": provider
     }
+
+
+# Auto Save
+def calculate_auto_save(monthly_income):
+    """Tính số tiền tiết kiệm bằng 20% thu nhập tháng."""
+    if monthly_income <= 0:
+        raise ValueError("Thu nhập không hợp lệ")
+
+    return int(monthly_income * 0.2)
+
+def calculate_round_up(amount, step=10000):
+    """Tính số tiền tiết kiệm từ phần tiền làm tròn."""    
+    if amount <= 0 or step <= 0:        
+        raise ValueError("Số tiền hoặc mức làm tròn không hợp lệ")    
+    
+    return (-amount) % step
+
+def has_pis_permission(consent):
+    """Kiểm tra quyền khởi tạo thanh toán PIS."""
+
+    if not consent:
+        return False
+
+    if consent.get("status") != "ACTIVE":
+        return False
+
+    scopes = consent.get("scopes", {})
+
+    if isinstance(scopes, list):
+        return "initiate_payment" in scopes
+
+    if isinstance(scopes, dict):
+        return scopes.get("initiate_payment") is True
+
+    return False

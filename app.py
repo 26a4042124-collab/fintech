@@ -6,7 +6,11 @@ import re
 import socket
 import io
 import uuid
+import secrets
 from datetime import datetime, timedelta
+from threading import Lock
+from sqlalchemy import text
+
 
 if sys.stdout and hasattr(sys.stdout, 'reconfigure'):
     sys.stdout.reconfigure(encoding='utf-8')
@@ -45,7 +49,10 @@ from modules.open_banking import (
     get_available_banks, 
     fetch_open_banking_transactions, 
     simulate_bank_connection,
-    get_provider_by_id
+    get_provider_by_id,
+    calculate_auto_save,
+    calculate_round_up,
+    has_pis_permission
 )
 from modules.ai_categorizer import (
     process_all_transactions, 
@@ -56,7 +63,12 @@ from modules.ai_categorizer import (
 )
 from modules.health_scoring import compute_financial_health, suggest_ratio_by_income
 from modules.chatbot_ai import generate_chatbot_response
-from modules.otp_service import generate_otp, send_otp_email, verify_otp
+from modules.otp_service import (
+    generate_otp,
+    send_otp_email, 
+    verify_otp,
+    OTP_EXPIRE_SECONDS
+)
 from modules.database import (
     SavingsGoal,
     SessionLocal,
@@ -65,6 +77,8 @@ from modules.database import (
     User,
     Wallet,
     session_scope,
+    BankConsent,
+    AuditLog,
 )
 
 app = Flask(__name__)
@@ -1612,6 +1626,444 @@ def analytics():
 # ==========================================================================
 # 7. Goals
 # ==========================================================================
+PIS_PENDING_PAYMENTS = {}
+
+PIS_MAX_OTP_ATTEMPTS = 5
+
+PIS_PAYMENT_LOCK = Lock()
+@app.route('/api/pis/create', methods=['POST'])
+def api_pis_create():
+
+    # 1. Kiểm tra đăng nhập
+    if 'user' not in session:
+        return jsonify({
+            "success": False,
+            "message": "Bạn chưa đăng nhập."
+        }), 401
+
+    # 2. Nhận dữ liệu từ giao diện
+    data = request.get_json(silent=True) or {}
+
+    method = data.get("method")
+    wallet_id = data.get("wallet_id")
+    goal_id = data.get("goal_id")
+
+    user_id = session["user"]["id"]
+
+    with session_scope() as db:
+
+        # 3. Lấy thông tin người dùng
+        user = db.query(User).filter_by(
+            id=user_id,
+            status="active"
+        ).first()
+
+        if not user:
+            return jsonify({
+                "success": False,
+                "message": "Tài khoản không hợp lệ."
+            }), 403
+
+        # 4. Kiểm tra tài khoản nguồn
+        wallet = db.query(Wallet).filter_by(
+            id=wallet_id,
+            user_id=user_id
+        ).first()
+
+        if not wallet:
+            return jsonify({
+                "success": False,
+                "message": "Không tìm thấy tài khoản nguồn."
+            }), 404
+
+        # 5. Kiểm tra hũ mục tiêu
+        goal = db.query(SavingsGoal).filter_by(
+            id=goal_id,
+            user_id=user_id
+        ).first()
+
+        if not goal:
+            return jsonify({
+                "success": False,
+                "message": "Không tìm thấy hũ mục tiêu."
+            }), 404
+
+        # 6. Kiểm tra kết nối ngân hàng
+        if (
+            wallet.wallet_type != "BANK"
+            or wallet.connection_status != "CONNECTED"
+        ):
+            return jsonify({
+                "success": False,
+                "message": "Tài khoản chưa kết nối Open Banking."
+            }), 400
+
+        # 7. Kiểm tra Consent
+        consent = db.query(BankConsent).filter_by(
+            consent_id=wallet.consent_id,
+            user_id=user_id
+        ).first()
+
+        if not consent:
+            return jsonify({
+                "success": False,
+                "message": "Không tìm thấy Consent ngân hàng."
+            }), 403
+
+        consent_data = {
+            "status": consent.status,
+            "scopes": json.loads(consent.scopes or "[]")
+        }
+
+        if not has_pis_permission(consent_data):
+            return jsonify({
+                "success": False,
+                "message": "Chưa được cấp quyền thanh toán PIS."
+            }), 403
+
+        # 8. Kiểm tra thời hạn Consent
+        if (
+            not consent.expires_at
+            or consent.expires_at[:10]
+            < datetime.now().strftime("%Y-%m-%d")
+        ):
+            return jsonify({
+                "success": False,
+                "message": "Consent ngân hàng đã hết hạn."
+            }), 403
+
+        # 9. Tính số tiền tiết kiệm
+        if method == "auto_save":
+
+            amount = calculate_auto_save(
+                user.monthly_income
+            )
+
+        elif method == "round_up":
+
+            latest_transaction = db.query(Transaction).filter(
+                Transaction.wallet_id == wallet.id,
+                Transaction.type == "OUTFLOW",
+                Transaction.source != "PIS_SAVINGS"
+            ).order_by(
+                Transaction.timestamp.desc()
+            ).first()
+
+            if not latest_transaction:
+                return jsonify({
+                    "success": False,
+                    "message": "Chưa có giao dịch chi tiêu."
+                }), 400
+
+            amount = calculate_round_up(
+                latest_transaction.amount,
+                user.round_up_step or 10000
+            )
+
+        else:
+            return jsonify({
+                "success": False,
+                "message": "Phương thức tiết kiệm không hợp lệ."
+            }), 400
+
+        # 10. Kiểm tra số tiền
+        if amount <= 0:
+            return jsonify({
+                "success": False,
+                "message": "Không có số tiền cần tiết kiệm."
+            }), 400
+
+        # 11. Kiểm tra số dư
+        if wallet.current_balance < amount:
+            return jsonify({
+                "success": False,
+                "message": "Số dư tài khoản không đủ."
+            }), 400
+
+        # 12. Tạo mã thanh toán
+        payment_id = uuid.uuid4().hex
+
+        # 13. Sinh SmartOTP 6 số
+        otp = f"{secrets.randbelow(1000000):06d}"
+
+        # 14. Lưu lệnh chờ xác thực
+        PIS_PENDING_PAYMENTS[payment_id] = {
+            "user_id": user_id,
+            "wallet_id": wallet_id,
+            "goal_id": goal_id,
+            "method": method,
+            "amount": amount,
+            "otp": otp,
+            "created_at": time.time(),
+            "attempts": 0,
+            "status": "PENDING"
+        }
+
+        # Hiển thị OTP trong Terminal để demo Sandbox
+        if app.debug:
+            print(f"[PIS SANDBOX] SmartOTP: {otp}")
+
+        # 15. Trả kết quả về giao diện
+        return jsonify({
+            "success": True,
+            "payment_id": payment_id,
+            "amount": amount,
+            "wallet_name": wallet.wallet_name,
+            "goal_name": goal.goal_name,
+            "expires_in": OTP_EXPIRE_SECONDS,
+            "message": "Vui lòng xác thực SmartOTP."
+        })
+
+@app.route('/api/pis/confirm', methods=['POST'])
+def api_pis_confirm():
+
+    # 1. Kiểm tra đăng nhập
+    if 'user' not in session:
+        return jsonify({
+            "success": False,
+            "message": "Bạn chưa đăng nhập."
+        }), 401
+
+    user_id = session["user"]["id"]
+
+    # 2. Nhận dữ liệu từ giao diện
+    data = request.get_json(silent=True) or {}
+
+    payment_id = data.get("payment_id")
+    input_otp = str(data.get("otp", "")).strip()
+
+    # 3. Kiểm tra định dạng OTP
+    if not re.fullmatch(r"[0-9]{6}", input_otp):
+        return jsonify({
+            "success": False,
+            "message": "Vui lòng nhập OTP gồm 6 chữ số."
+        }), 400
+
+    with PIS_PAYMENT_LOCK:
+
+        # 4. Lấy lệnh thanh toán
+        payment = PIS_PENDING_PAYMENTS.get(payment_id)
+
+        if not payment:
+            return jsonify({
+                "success": False,
+                "message": "Không tìm thấy lệnh thanh toán."
+            }), 404
+
+        # 5. Kiểm tra quyền sở hữu
+        if payment["user_id"] != user_id:
+            return jsonify({
+                "success": False,
+                "message": "Bạn không có quyền xác nhận lệnh này."
+            }), 403
+
+        # 6. Kiểm tra trạng thái lệnh
+        if payment["status"] != "PENDING":
+            return jsonify({
+                "success": False,
+                "message": "Lệnh không còn hiệu lực."
+            }), 400
+
+        # 7. Kiểm tra số lần nhập OTP
+        if payment["attempts"] >= PIS_MAX_OTP_ATTEMPTS:
+            payment["status"] = "LOCKED"
+
+            return jsonify({
+                "success": False,
+                "message": "Bạn đã nhập sai OTP quá nhiều lần."
+            }), 400
+
+        # 8. Kiểm tra thời hạn OTP
+        if time.time() - payment["created_at"] >= OTP_EXPIRE_SECONDS:
+
+            payment["status"] = "EXPIRED"
+
+            return jsonify({
+                "success": False,
+                "message": "SmartOTP đã hết hạn."
+            }), 400
+
+        # 9. Xác thực OTP bằng OTP Service có sẵn
+        result = verify_otp(
+            payment["otp"],
+            payment["created_at"],
+            input_otp
+        )
+
+        if not result["valid"]:
+
+            payment["attempts"] += 1
+
+            if payment["attempts"] >= PIS_MAX_OTP_ATTEMPTS:
+                payment["status"] = "LOCKED"
+
+            return jsonify({
+                "success": False,
+                "message": result["reason"]
+            }), 400
+
+        # 10. Thực hiện giao dịch SQL
+        try:
+
+            with session_scope() as db:
+
+                # Khóa ghi SQLite trong khi xử lý
+                db.execute(text("BEGIN IMMEDIATE"))
+
+                user = db.query(User).filter_by(
+                    id=user_id,
+                    status="active"
+                ).first()
+
+                wallet = db.query(Wallet).filter_by(
+                    id=payment["wallet_id"],
+                    user_id=user_id
+                ).first()
+
+                goal = db.query(SavingsGoal).filter_by(
+                    id=payment["goal_id"],
+                    user_id=user_id
+                ).first()
+
+                if not user or not wallet or not goal:
+                    return jsonify({
+                        "success": False,
+                        "message": "Thông tin giao dịch không hợp lệ."
+                    }), 404
+
+                # Kiểm tra lại kết nối ngân hàng
+                if (
+                    wallet.wallet_type != "BANK"
+                    or wallet.connection_status != "CONNECTED"
+                ):
+                    return jsonify({
+                        "success": False,
+                        "message": "Tài khoản chưa kết nối Open Banking."
+                    }), 400
+
+                # Kiểm tra lại Consent
+                consent = db.query(BankConsent).filter_by(
+                    consent_id=wallet.consent_id,
+                    user_id=user_id
+                ).first()
+
+                if not consent:
+                    return jsonify({
+                        "success": False,
+                        "message": "Không tìm thấy Consent."
+                    }), 403
+
+                consent_data = {
+                    "status": consent.status,
+                    "scopes": json.loads(consent.scopes or "[]")
+                }
+
+                if not has_pis_permission(consent_data):
+                    return jsonify({
+                        "success": False,
+                        "message": "Quyền thanh toán PIS không hợp lệ."
+                    }), 403
+
+                if (
+                    not consent.expires_at
+                    or consent.expires_at[:10]
+                    < datetime.now().strftime("%Y-%m-%d")
+                ):
+                    return jsonify({
+                        "success": False,
+                        "message": "Consent ngân hàng đã hết hạn."
+                    }), 403
+
+                amount = payment["amount"]
+
+                # Kiểm tra giao dịch đã tồn tại chưa
+                existing = db.query(Transaction).filter_by(
+                    id=f"PIS_{payment_id}"
+                ).first()
+
+                if existing:
+                    return jsonify({
+                        "success": False,
+                        "message": "Giao dịch đã được thực hiện."
+                    }), 409
+
+                # Kiểm tra lại số dư
+                if wallet.current_balance < amount:
+                    return jsonify({
+                        "success": False,
+                        "message": "Số dư tài khoản không đủ."
+                    }), 400
+
+                # 11. Trừ tiền tài khoản nguồn
+                wallet.current_balance -= amount
+
+                # 12. Cộng tiền vào hũ mục tiêu
+                goal.current_amount += amount
+
+                timestamp = datetime.now().isoformat(
+                    timespec="seconds"
+                )
+
+                wallet.updated_at = timestamp
+
+                # 13. Ghi bảng transactions
+                transaction = Transaction(
+                    id=f"PIS_{payment_id}",
+                    wallet_id=wallet.id,
+                    timestamp=timestamp,
+                    type="OUTFLOW",
+                    amount=amount,
+                    description=f"Auto-Save vào hũ {goal.goal_name}",
+                    source="PIS_SAVINGS",
+                    reference_code=payment_id
+                )
+
+                db.add(transaction)
+
+                # 14. Ghi bảng audit_logs
+                audit = AuditLog(
+                    id=f"LOG_{uuid.uuid4().hex}",
+                    user_id=user_id,
+                    actor_name=user.username,
+                    action="Open Banking PIS Auto-Save",
+                    target=payment_id,
+                    result="Success",
+                    details=(
+                        f"Xác thực SmartOTP thành công. "
+                        f"Tiết kiệm {amount:,}đ "
+                        f"vào hũ {goal.goal_name}"
+                    ),
+                    ip=request.remote_addr,
+                    timestamp=timestamp
+                )
+
+                db.add(audit)
+
+                new_balance = wallet.current_balance
+                new_goal_amount = goal.current_amount
+
+            # 15. Đánh dấu lệnh hoàn thành sau khi SQL commit
+            payment["status"] = "SUCCESS"
+            payment.pop("otp", None)
+
+            return jsonify({
+                "success": True,
+                "message": "Tiết kiệm thành công!",
+                "amount": amount,
+                "wallet_balance": new_balance,
+                "goal_amount": new_goal_amount
+            })
+
+        except Exception:
+
+            app.logger.exception("PIS transaction failed")
+
+            return jsonify({
+                "success": False,
+                "message": "Giao dịch thất bại. Vui lòng thử lại."
+            }), 500
+
+
 @app.route('/goals')
 @login_required
 def goals():
