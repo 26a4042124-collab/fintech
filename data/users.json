@@ -239,7 +239,7 @@
         "bank_id": "VCB",
         "account_no": "•••• 5938",
         "initialBalance": 11500000,
-        "currentBalance": 2180000,
+        "currentBalance": 11500000,
         "managementMode": "connect",
         "connectionStatus": "connected",
         "consentId": "CONSENT_VCB_01",
@@ -247,7 +247,7 @@
         "color": "linear-gradient(135deg, #0A4D2E 0%, #006837 60%, #15803D 100%)",
         "createdAt": "2026-10-01T08:00:00",
         "updatedAt": "2026-10-26T08:00:00",
-        "lastSyncedAt": "2026-10-26 08:00"
+        "lastSyncedAt": "2026-11-17 10:30"
       },
       {
         "id": "W_OB_TCB_19038475920",
@@ -257,7 +257,7 @@
         "bank_id": "TCB",
         "account_no": "•••• 5920",
         "initialBalance": 5000000,
-        "currentBalance": 1766000,
+        "currentBalance": 5000000,
         "managementMode": "connect",
         "connectionStatus": "connected",
         "consentId": "CONSENT_TCB_01",
@@ -275,7 +275,7 @@
         "bank_id": "MBB",
         "account_no": "•••• 4321",
         "initialBalance": 1500000,
-        "currentBalance": 505000,
+        "currentBalance": 1500000,
         "managementMode": "connect",
         "connectionStatus": "connected",
         "consentId": "CONSENT_MBB_01",
