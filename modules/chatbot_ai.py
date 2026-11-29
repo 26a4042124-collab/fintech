@@ -101,6 +101,67 @@ def _rule_based_response(user_message, health_data):
         res += "\n💡 Bạn có thể bật/tắt từng quyền hoặc cấp lại quyền bất kỳ lúc nào trong **Hồ sơ & Quyền dữ liệu**!"
         return res
 
+    # 0d. Câu hỏi về Hóa đơn AI OCR vừa quét (TECH-12)
+    elif any(k in msg for k in ["hóa đơn", "hoa don", "ocr", "vừa quét", "quét bill", "bill", "biên lai"]):
+        receipt = health_data.get("last_ocr_receipt")
+        if isinstance(receipt, dict) and (receipt.get("total_amount", 0) > 0 or receipt.get("items")):
+            merchant = receipt.get("merchant") or "Cửa hàng không rõ"
+            total_amt = float(receipt.get("total_amount") or 0)
+            wallet_name = receipt.get("wallet") or "Tiền mặt"
+            ts = receipt.get("timestamp") or "Gần đây"
+            items = receipt.get("items") or []
+            status_txt = "Đã lưu vào sổ giao dịch" if receipt.get("status") == "saved" else "Vừa quét xong (chờ xác nhận lưu)"
+            pct_income = round((total_amt / income) * 100, 1) if income > 0 else 0
+            lines = [
+                f"🧾 **Hóa đơn AI OCR gần nhất của bạn ({status_txt}):**\n",
+                f"• **Cửa hàng**: **{merchant}** ({ts})",
+                f"• **Tổng tiền**: **{total_amt:,.0f} VNĐ** (~{pct_income}% thu nhập tháng) • Ví: **{wallet_name}**",
+            ]
+            if items:
+                lines.append(f"• **Chi tiết ({len(items)} món)**:")
+                for it in items[:5]:
+                    it_name = it.get("name") or "Món hàng"
+                    it_amt = float(it.get("amount") or 0)
+                    it_cat = it.get("category") or "Khác"
+                    lines.append(f"  ↳ {it_name}: **{it_amt:,.0f}đ** (*{it_cat}*)")
+                if len(items) > 5:
+                    lines.append(f"  ↳ ... và {len(items) - 5} món khác.")
+            lines.append("\n💡 Bạn có thể quét thêm hóa đơn tiền mặt tại nút **Quét hóa đơn AI OCR** trên Trang chủ hoặc trang Ghi chép để số liệu dòng tiền luôn đầy đủ 100%!")
+            return "\n".join(lines)
+        return (
+            "🧾 **Bạn chưa có hóa đơn AI OCR nào gần đây.**\n\n"
+            "• Hãy bấm **Quét hóa đơn AI OCR** trên Trang chủ hoặc vào mục **Ghi chép** để chụp/tải ảnh hóa đơn tiền mặt (WinMart, Highlands Coffee, điện nước...).\n"
+            "• Sau khi quét hoặc lưu hóa đơn, tôi sẽ tự động phân tích chi tiết từng món và mức ảnh hưởng đến ngân sách của bạn!"
+        )
+
+    # 0e. Câu hỏi về Điểm tín dụng dòng tiền / Vay / Trả góp / DTI / CIC (TECH-12)
+    elif any(k in msg for k in ["tín dụng", "tin dung", "cic", "dti", "trả góp", "tra gop", "trả tối thiểu", "vay vốn", "vay tiền", "vay mua", "vay laptop"]):
+        credit = health_data.get("credit_profile")
+        if isinstance(credit, dict) and credit.get("score"):
+            c_score = credit.get("score")
+            c_grade = credit.get("grade") or credit.get("cic_rank") or "B"
+            c_dti = credit.get("dti_ratio", 0)
+            c_max_emi = credit.get("max_safe_emi", int(round(income * 0.35)))
+            c_advice = credit.get("advice") or "Giữ tỷ lệ DTI dưới 35% thu nhập và thanh toán dư nợ thẻ tín dụng đúng hạn."
+            return (
+                f"💳 **Hồ sơ Tín dụng Dòng tiền của bạn:**\n\n"
+                f"• **Điểm tín dụng thay thế**: **{c_score}/850** (Xếp hạng **{c_grade}**)\n"
+                f"• **Tỷ lệ nợ trên thu nhập (DTI)**: **{c_dti}%** (Ngưỡng an toàn khuyến nghị: **≤ 35%**)\n"
+                f"• **Trần trả góp an toàn tối đa**: **{c_max_emi:,.0f} VNĐ/tháng**\n\n"
+                f"👉 **Khuyến nghị**: {c_advice}"
+            )
+        max_safe_emi = int(round(income * 0.35))
+        rem = float(health_data.get("net_remaining") or 0)
+        tot_exp = float(health_data.get("total_expense") or 0)
+        safe_extra_emi = max(0, int(round(min(max_safe_emi, rem))))
+        return (
+            f"💳 **Đánh giá sơ bộ năng lực trả góp & DTI theo dòng tiền hiện tại:**\n\n"
+            f"• **Thu nhập tháng**: **{income:,.0f} VNĐ** | **Đã chi**: **{tot_exp:,.0f} VNĐ** | **Dư ròng**: **{rem:,.0f} VNĐ**\n"
+            f"• **Ngưỡng trả góp chuẩn an toàn (DTI ≤ 35%)**: tối đa **{max_safe_emi:,.0f} VNĐ/tháng**.\n"
+            f"• **Dư địa trả góp thực tế hiện tại** (dựa trên số dư ròng): khoảng **{safe_extra_emi:,.0f} VNĐ/tháng**.\n\n"
+            f"💡 **Lưu ý**: Tránh chỉ trả tối thiểu 5% dư nợ thẻ tín dụng (lãi suất ~25–35%/năm). Trước khi vay hoặc mua trả góp (như Laptop 25tr), hãy ưu tiên cắt giảm rò rỉ chi tiêu để giữ DTI an toàn!"
+        )
+
     # 1. Câu hỏi về Dự báo Dòng tiền / Cạn ví / Cuối tháng / Burn rate
     elif any(k in msg for k in ["dự báo", "dòng tiền", "cạn ví", "hết tiền", "thâm hụt", "burn rate", "tốc độ tiêu", "cuối tháng"]):
         cf = health_data.get("cashflow_forecast", {})
@@ -286,10 +347,10 @@ def _rule_based_response(user_message, health_data):
         return (
             f"Chào bạn! Tôi là Trợ lý AI **FinLab**. Tôi đã phân tích toàn bộ dữ liệu dòng tiền qua Open Banking của bạn tháng này.\n\n"
             f"Bạn có thể hỏi tôi:\n"
+            f"• *'Hóa đơn vừa quét OCR gồm những món gì?'*\n"
             f"• *'Dự báo dòng tiền cuối tháng của tôi thế nào, có bị cạn ví không?'*\n"
+            f"• *'Điểm tín dụng & mức trả góp an toàn (DTI) của tôi là bao nhiêu?'*\n"
             f"• *'Tháng này tôi gom được bao nhiêu tiền lẻ Heo đất?'*\n"
-            f"• *'Tiến độ mục tiêu mua Laptop và Quỹ khẩn cấp ra sao?'*\n"
-            f"• *'Các danh mục nào đang vượt hạn mức chi tiêu?'*\n"
             f"• *'Có khoản đăng ký ngầm nào đang trừ tiền không?'*"
         )
 

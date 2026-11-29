@@ -143,10 +143,14 @@
                 <i class="fa-solid fa-bullseye"></i> <span>Mục tiêu tài chính</span>
               </a>
 
-              <div class="drawer-group-title">TRỢ LÝ TÀI CHÍNH</div>
+              <div class="drawer-group-title">TRỢ LÝ TÀI CHÍNH &amp; AI</div>
+              <a href="{{ url_for('add_transaction', mode='ocr') }}" class="drawer-nav-item {% if active_page == 'add_transaction' %}active{% endif %}" onclick="toggleInAppDrawer()">
+                <i class="fa-solid fa-camera-retro" style="color:#0EA5E9;"></i> <span>Quét hóa đơn AI OCR</span>
+                <span style="margin-left:auto;font-size:9.5px;background:rgba(14,165,233,0.12);color:#0284C7;padding:2px 6px;border-radius:6px;font-weight:700;">OCR</span>
+              </a>
               <button type="button" class="drawer-nav-item" style="width:100%;text-align:left;background:none;border:none;cursor:pointer;font-family:inherit;" onclick="toggleInAppDrawer();toggleInAppChat();">
                 <i class="fa-solid fa-robot" style="color:var(--accent);"></i> <span>Trợ lý AI FinLab</span>
-                <span style="margin-left:auto;font-size:9.5px;background:rgba(232,99,42,0.12);color:var(--accent);padding:2px 6px;border-radius:6px;font-weight:700;">Hỏi đáp</span>
+                <span style="margin-left:auto;font-size:9.5px;background:rgba(232,99,42,0.12);color:var(--accent);padding:2px 6px;border-radius:6px;font-weight:700;">Hybrid AI</span>
               </button>
 
               <div class="drawer-group-title">HỆ THỐNG</div>
@@ -193,7 +197,9 @@
             </div>
             <div class="chat-chips">
               <button class="chip" onclick="askAiPrompt('Tháng này tôi tiêu bao nhiêu?')">💸 Chi tiêu tháng?</button>
+              <button class="chip" onclick="askAiPrompt('Hóa đơn vừa quét OCR gồm những món gì?')">🧾 Hóa đơn OCR?</button>
               <button class="chip" onclick="askAiPrompt('Có khoản chi nào bất thường không?')">⚠️ Bất thường?</button>
+              <button class="chip" onclick="askAiPrompt('Điểm tín dụng và mức trả góp an toàn DTI của tôi thế nào?')">💳 Năng lực trả góp?</button>
               <button class="chip" onclick="askAiPrompt('Tài khoản ngân hàng liên kết thế nào?')">🏦 Ngân hàng liên kết</button>
               <button class="chip" onclick="askAiPrompt('Làm sao để tiết kiệm thêm?')">💡 Tiết kiệm?</button>
             </div>

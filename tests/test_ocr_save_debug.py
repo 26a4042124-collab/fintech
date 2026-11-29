@@ -6,6 +6,13 @@ Kiểm tra:
 3. Format có đúng không?
 """
 
+import os
+import sys
+
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if BASE_DIR not in sys.path:
+    sys.path.insert(0, BASE_DIR)
+
 from modules.database import SessionLocal, Transaction, User, Wallet, Category
 from modules.auth import _user_dict
 import json

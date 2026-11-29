@@ -1,12 +1,17 @@
 import json
 import os
+import sys
 from calendar import monthrange
 from datetime import date, datetime
+
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if BASE_DIR not in sys.path:
+    sys.path.insert(0, BASE_DIR)
 
 from dotenv import load_dotenv
 from sqlalchemy import case, func
 
-load_dotenv(dotenv_path=os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
+load_dotenv(dotenv_path=os.path.join(BASE_DIR, ".env"))
 
 from modules.database import (
     AuditLog,
@@ -27,7 +32,7 @@ from modules.open_banking import account_number_hmac, encrypt_access_token, encr
 from werkzeug.security import generate_password_hash
 
 
-DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
+DATA_DIR = os.path.join(BASE_DIR, "data")
 BASELINE_USERNAME = "nguyen_van_a"
 EXPECTED_BASELINE = {
     "transactions": 35,

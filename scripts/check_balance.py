@@ -1,6 +1,8 @@
-    import json
+import json
+import os
 
-with open("data/users.json", encoding="utf-8") as f:
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+with open(os.path.join(BASE_DIR, "data", "users.json"), encoding="utf-8") as f:
     data = json.load(f)
 
 for user in data:

@@ -7,8 +7,8 @@ import sys
 import time
 from pathlib import Path
 
-# Thêm parent directory vào path
-sys.path.insert(0, str(Path(__file__).parent))
+# Thêm fintech root directory vào path
+sys.path.insert(0, str(Path(__file__).parent.parent))
 
 def test_easyocr_real():
     """Test EasyOCR từ đầu đến cuối với ảnh thực"""
@@ -20,7 +20,7 @@ def test_easyocr_real():
     # Bước 1: Import module
     print("\n[1/6] Import EasyOCR scanner module...")
     try:
-        from modules.easyocr_scanner import (
+        from modules.ocr.easyocr_scanner import (
             preprocess_image, 
             scan_with_fallback,
             get_ocr_reader,

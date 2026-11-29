@@ -1267,6 +1267,17 @@ function toggleOcrSection() {
   btn.classList.toggle('active', isHidden);
 }
 
+// Tự động mở khung Quét hóa đơn AI OCR khi đi từ Dashboard/Menu (?mode=ocr hoặc #ocr)
+document.addEventListener('DOMContentLoaded', () => {
+  const params = new URLSearchParams(window.location.search);
+  if (params.get('mode') === 'ocr' || window.location.hash === '#ocr') {
+    const body = document.getElementById('ocr-body');
+    if (body && body.style.display === 'none') {
+      toggleOcrSection();
+    }
+  }
+});
+
 // Drag & drop support
 const uploadArea = document.getElementById('ocr-upload-area');
 if (uploadArea) {
