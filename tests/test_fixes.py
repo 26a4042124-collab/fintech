@@ -1,6 +1,13 @@
+import os
+import sys
 import json
 import unittest
 from unittest.mock import patch
+
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if BASE_DIR not in sys.path:
+    sys.path.insert(0, BASE_DIR)
+
 from modules.ai_categorizer import categorize_transaction, process_all_transactions
 from modules.health_scoring import compute_financial_health
 from modules.chatbot_ai import generate_chatbot_response, mask_pii
@@ -50,7 +57,7 @@ class TestFinLabFixes(unittest.TestCase):
         self.assertEqual(res_house["bucket"], "NEEDS")
 
     def test_05_health_scoring_and_subscription_leak(self):
-        with open("data/mock_transactions.json", "r", encoding="utf-8") as f:
+        with open(os.path.join(BASE_DIR, "data", "mock_transactions.json"), "r", encoding="utf-8") as f:
             txns = json.load(f)
         enriched = process_all_transactions(txns)
         health = compute_financial_health(enriched)
@@ -73,7 +80,7 @@ class TestFinLabFixes(unittest.TestCase):
         self.assertEqual(health["subscription_leaks"]["total_amount"], 260000 + 59000 + 290000)
 
     def test_06_chatbot_responses(self):
-        with open("data/mock_transactions.json", "r", encoding="utf-8") as f:
+        with open(os.path.join(BASE_DIR, "data", "mock_transactions.json"), "r", encoding="utf-8") as f:
             txns = json.load(f)
         enriched = process_all_transactions(txns)
         health = compute_financial_health(enriched)
@@ -168,7 +175,7 @@ class TestFinLabFixes(unittest.TestCase):
 
     def test_09_chatbot_hybrid_rag_and_offline_fallback(self):
         """TECH-11: Kiểm chứng Hybrid RAG gửi prompt đã ẩn danh PII, tôn trọng Consent & Fallback Offline"""
-        with open("data/mock_transactions.json", "r", encoding="utf-8") as f:
+        with open(os.path.join(BASE_DIR, "data", "mock_transactions.json"), "r", encoding="utf-8") as f:
             txns = json.load(f)
         enriched = process_all_transactions(txns)
         health = compute_financial_health(enriched)
@@ -218,6 +225,52 @@ class TestFinLabFixes(unittest.TestCase):
             )
             mock_llm.assert_not_called()
         self.assertEqual(meta_no_ai["fallback_reason"], "ai_consent_disabled")
+
+    def test_10_chatbot_ocr_credit_and_dashboard_widgets(self):
+        # 1. Test Chatbot trả lời câu hỏi về hóa đơn OCR & năng lực trả góp DTI
+        health = {
+            "income": 18000000,
+            "total_expense": 13549000,
+            "net_remaining": 4451000,
+            "last_ocr_receipt": {
+                "merchant": "Highlands Coffee",
+                "timestamp": "2026-10-26 14:30",
+                "wallet": "Tiền mặt",
+                "total_amount": 95000,
+                "status": "saved",
+                "items": [
+                    {"name": "Phin Sữa Đá", "amount": 45000, "category": "Ăn uống & Cà phê ngoài"},
+                    {"name": "Trà Sen Vàng", "amount": 50000, "category": "Ăn uống & Cà phê ngoài"},
+                ],
+            },
+        }
+        ocr_reply = generate_chatbot_response("Hóa đơn vừa quét OCR gồm những món gì?", health, use_llm=False)
+        self.assertIn("Highlands Coffee", ocr_reply)
+        self.assertIn("95,000", ocr_reply)
+        self.assertIn("Phin Sữa Đá", ocr_reply)
+
+        dti_reply = generate_chatbot_response("Điểm tín dụng và mức trả góp an toàn DTI của tôi thế nào?", health, use_llm=False)
+        self.assertIn("DTI", dti_reply)
+        self.assertIn("6,300,000", dti_reply)
+
+        # 2. Test Dashboard & Drawer render đúng widget OCR + Chatbot quick chips
+        app.config["TESTING"] = True
+        with app.test_client() as client:
+            client.post("/login", data={"username": "nguyen_van_a", "password": "password123"}, follow_redirects=True)
+            dash = client.get("/dashboard")
+            self.assertEqual(dash.status_code, 200)
+            html = dash.data.decode("utf-8")
+            self.assertIn("Quét hóa đơn OCR", html)
+            self.assertIn("Hóa đơn OCR?", html)
+            self.assertIn("Năng lực trả góp?", html)
+
+            # Test /api/chat sử dụng session last_ocr_receipt
+            with client.session_transaction() as sess:
+                sess["last_ocr_receipt"] = health["last_ocr_receipt"]
+            chat_res = client.post("/api/chat", json={"message": "Hóa đơn vừa quét OCR?"})
+            self.assertEqual(chat_res.status_code, 200)
+            payload = chat_res.get_json()
+            self.assertIn("Highlands Coffee", payload.get("reply", ""))
 
 if __name__ == "__main__":
     unittest.main()

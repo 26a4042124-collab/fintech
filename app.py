@@ -461,6 +461,72 @@ def logout():
     session.clear()
     return redirect(url_for('landing'))
 
+def _get_latest_ocr_receipt_context(user, enriched_txns):
+    """
+    Lấy thông tin hóa đơn AI OCR gần nhất (ưu tiên từ session vừa quét/lưu,
+    fallback sang giao dịch nguồn OCR mới nhất trong SQLite) để cấp cho Chatbot & Dashboard.
+    """
+    cached = session.get('last_ocr_receipt')
+    if isinstance(cached, dict) and (cached.get('total_amount', 0) > 0 or cached.get('items')):
+        return cached
+
+    ocr_txns = []
+    for t in (enriched_txns or []):
+        src = str(t.get('source') or '').upper()
+        desc = str(t.get('description') or '')
+        ref = str(t.get('reference_code') or '')
+        if src == 'OCR' or desc.startswith('[OCR-') or ref.startswith('OCR.'):
+            ocr_txns.append(t)
+
+    if not ocr_txns:
+        return None
+
+    latest = ocr_txns[0]
+    latest_ref = str(latest.get('reference_code') or '')
+    grouped = [t for t in ocr_txns if latest_ref and str(t.get('reference_code') or '') == latest_ref] or [latest]
+
+    merchant = 'Cửa hàng'
+    items = []
+    total_amount = 0
+    for t in grouped:
+        desc = str(t.get('description') or '')
+        m = re.match(r'^\[OCR-(.+?)\]\s*(.*)$', desc)
+        if m:
+            merchant = m.group(1).strip() or merchant
+            item_name = m.group(2).strip() or desc
+        else:
+            item_name = desc or 'Món hàng OCR'
+        amt = float(t.get('amount') or 0)
+        total_amount += amt
+        items.append({
+            'name': item_name,
+            'amount': amt,
+            'category': t.get('ai_category') or t.get('category') or 'Khác',
+        })
+
+    return {
+        'merchant': merchant,
+        'timestamp': str(latest.get('timestamp') or '')[:16],
+        'wallet': latest.get('bank') or 'Tiền mặt',
+        'total_amount': total_amount,
+        'items': items,
+        'status': 'saved',
+        'reference_code': latest_ref,
+    }
+
+
+def _get_credit_profile_context(user, enriched_txns, health_data):
+    """
+    Móc nối an toàn với phân hệ CreditTech (modules/credit_scoring.py) khi đã được tích hợp.
+    Trả về None nếu module chưa tồn tại để không làm gián đoạn ứng dụng.
+    """
+    try:
+        from modules.credit_scoring import compute_credit_profile
+        return compute_credit_profile(user=user, transactions=enriched_txns, health_data=health_data)
+    except Exception:
+        return None
+
+
 # ==========================================================================
 # 4. Dashboard
 # ==========================================================================
@@ -482,13 +548,26 @@ def dashboard():
         current_month_str = f"tháng {top_ym[5:7]}/{top_ym[:4]}"
     else:
         current_month_str = f"tháng {datetime.now().strftime('%m/%Y')}"
+
+    latest_ocr = _get_latest_ocr_receipt_context(user, enriched_txns)
+    ocr_txn_count = sum(
+        1 for t in enriched_txns
+        if str(t.get('source') or '').upper() == 'OCR'
+        or str(t.get('description') or '').startswith('[OCR-')
+        or str(t.get('reference_code') or '').startswith('OCR.')
+    )
+    credit_profile = _get_credit_profile_context(user, enriched_txns, health_data)
+
     return render_template('dashboard.html',
         user=user,
         transactions=enriched_txns[:5],
         health=health_data,
         banks=banks,
         balance=balance,
-        current_month_str=current_month_str
+        current_month_str=current_month_str,
+        latest_ocr=latest_ocr,
+        ocr_txn_count=ocr_txn_count,
+        credit_profile=credit_profile
     )
 
 # ==========================================================================
@@ -1445,7 +1524,7 @@ def api_ai_categorize():
 # ==========================================================================
 # 5b2. OCR Receipt Scanner (Quét hóa đơn bằng Tesseract OCR - Local Offline)
 # ==========================================================================
-from modules.simple_ocr import preprocess_image, scan_with_fallback, ReceiptProcessingError
+from modules.ocr import preprocess_image, scan_with_fallback, ReceiptProcessingError
 from werkzeug.utils import secure_filename
 
 ALLOWED_EXTENSIONS = {'jpg', 'jpeg', 'png', 'webp'}
@@ -1507,6 +1586,25 @@ def api_ocr_scan_receipt():
         # Quét hóa đơn bằng EasyOCR local (offline)
         result = scan_with_fallback(image_bytes, category_names)
         
+        # Lưu tóm tắt hóa đơn vừa quét vào session để Chatbot AI có thể phân tích ngay
+        session['last_ocr_receipt'] = {
+            'merchant': result.get('merchant') or 'Không rõ',
+            'timestamp': result.get('timestamp') or time.strftime('%Y-%m-%d %H:%M'),
+            'wallet': 'Tiền mặt',
+            'total_amount': float(result.get('total_amount') or 0),
+            'items': [
+                {
+                    'name': str(it.get('name') or 'Món hàng')[:60],
+                    'amount': float(it.get('amount') or 0),
+                    'category': str(it.get('category') or 'Khác'),
+                }
+                for it in (result.get('items') or [])[:10]
+            ],
+            'status': 'scanned_preview',
+            'source': result.get('source', 'easyocr_local'),
+        }
+        session.modified = True
+
         # Log audit
         log_action(
             actor=user.get('username', 'user'),
@@ -1565,6 +1663,25 @@ def api_ocr_camera_capture():
         # Quét bằng EasyOCR
         result = scan_with_fallback(image_bytes, category_names)
         
+        # Lưu tóm tắt hóa đơn vừa chụp camera vào session để Chatbot AI có thể phân tích ngay
+        session['last_ocr_receipt'] = {
+            'merchant': result.get('merchant') or 'Không rõ',
+            'timestamp': result.get('timestamp') or time.strftime('%Y-%m-%d %H:%M'),
+            'wallet': 'Tiền mặt',
+            'total_amount': float(result.get('total_amount') or 0),
+            'items': [
+                {
+                    'name': str(it.get('name') or 'Món hàng')[:60],
+                    'amount': float(it.get('amount') or 0),
+                    'category': str(it.get('category') or 'Khác'),
+                }
+                for it in (result.get('items') or [])[:10]
+            ],
+            'status': 'scanned_preview',
+            'source': result.get('source', 'easyocr_local'),
+        }
+        session.modified = True
+
         log_action(
             actor=user.get('username', 'user'),
             action="Quét hóa đơn từ camera (EasyOCR)",
@@ -1685,6 +1802,15 @@ def api_ocr_confirm_receipt():
     
     updated_user = update_user_field(user['id'], 'custom_transactions', updated_txns)
     session['user'] = updated_user
+    session['last_ocr_receipt'] = {
+        'merchant': merchant,
+        'timestamp': txn_timestamp[:16],
+        'wallet': wallet,
+        'total_amount': float(total_amount),
+        'items': valid_items[:10],
+        'status': 'saved',
+        'reference_code': ref_code,
+    }
     session.modified = True
     
     # Log audit
@@ -2770,6 +2896,12 @@ def api_chat():
     enriched_txns, health_data = get_financial_data()
     user = get_current_user() or session.get('user', {})
     health_data['consents'] = user.get('consents', [])
+    last_ocr_receipt = _get_latest_ocr_receipt_context(user, enriched_txns)
+    if last_ocr_receipt:
+        health_data['last_ocr_receipt'] = last_ocr_receipt
+    credit_profile = _get_credit_profile_context(user, enriched_txns, health_data)
+    if credit_profile:
+        health_data['credit_profile'] = credit_profile
 
     use_llm = (
         not app.config.get('TESTING', False)

@@ -6,8 +6,8 @@ Test OCR đơn giản để kiểm tra lỗi
 import sys
 import os
 
-# Add current dir to path
-sys.path.insert(0, os.path.dirname(__file__))
+# Add fintech root dir to path
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 print("=" * 70)
 print("🧪 TEST OCR MODULE")
@@ -16,7 +16,7 @@ print("=" * 70)
 # Test 1: Import modules
 print("\n[1/5] Test import modules...")
 try:
-    from modules.simple_ocr import (
+    from modules.ocr.simple_ocr import (
         preprocess_image,
         scan_with_fallback,
         ReceiptProcessingError,

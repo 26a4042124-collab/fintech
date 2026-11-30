@@ -1,5 +1,12 @@
+import os
+import sys
 import unittest
 import json
+
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if BASE_DIR not in sys.path:
+    sys.path.insert(0, BASE_DIR)
+
 from app import app
 from modules.auth import authenticate_user, load_users, save_users
 from modules.health_scoring import suggest_ratio_by_income
@@ -139,8 +146,19 @@ class FinLabComprehensiveTestSuite(unittest.TestCase):
 
     def test_07_register_goals_custom_income_and_ratio(self):
         """Verify onboarding step persists user monthly_income and custom split"""
+        from modules.database import User as DbUser, session_scope
+
         test_phone = '0987654399'
         test_email = 'custom_budget_test@example.com'
+
+        def _cleanup_test_user():
+            with session_scope() as db:
+                for u in db.query(DbUser).filter(
+                    (DbUser.phone == test_phone) | (DbUser.email == test_email)
+                ).all():
+                    db.delete(u)
+
+        _cleanup_test_user()
         original_users = load_users()
         try:
             with self.client.session_transaction() as sess:
@@ -164,6 +182,7 @@ class FinLabComprehensiveTestSuite(unittest.TestCase):
             self.assertEqual(created['monthly_income'], 9500000)
             self.assertEqual(created['budget_ratio'], {'needs': 60, 'wants': 25, 'savings': 15})
         finally:
+            _cleanup_test_user()
             save_users(original_users)
 
 if __name__ == '__main__':
