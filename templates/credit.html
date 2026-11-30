@@ -1,0 +1,359 @@
+{% extends "base.html" %}
+
+{% block title %}Chấm điểm tín dụng AI{% endblock %}
+
+{% block body %}
+
+{% set active_page = 'credit' %}
+
+<div class="app-wrapper">
+
+    <!-- HEADER -->
+    <div class="status-bar">
+        <span>12:00</span>
+        <div class="status-bar-right">
+            <i class="fa-solid fa-signal"></i>
+            <i class="fa-solid fa-wifi"></i>
+            <i class="fa-solid fa-battery-full"></i>
+        </div>
+    </div>
+
+    <div class="top-bar">
+        <a href="{{ url_for('dashboard') }}" class="top-bar-back">
+            <i class="fa-solid fa-arrow-left"></i>
+        </a>
+        <div class="top-bar-title">Credit Scoring AI</div>
+        <div class="top-bar-action">
+            <i class="fa-solid fa-shield-halved"></i>
+        </div>
+    </div>
+
+    <div class="page-content">
+
+        <!-- INTRODUCTION -->
+        <div style="margin-bottom:20px;">
+            <h2 style="font-size:22px;font-weight:800;">
+                Đánh giá tín dụng
+            </h2>
+            <p style="font-size:13px;color:var(--text-muted);">
+                Phân tích khả năng tài chính dựa trên dòng tiền cá nhân.
+            </p>
+        </div>
+
+
+        <!-- 1. CREDIT SCORE -->
+        <div class="chart-card">
+
+            <div class="chart-card-title">
+                <i class="fa-solid fa-gauge-high"
+                   style="color:var(--accent);"></i>
+                Điểm tín dụng thay thế
+            </div>
+
+            <div style="text-align:center;padding:25px 10px;">
+
+                <div style="font-size:58px;font-weight:900;color:var(--accent);">
+                    {{ credit.score }}
+                </div>
+
+                <div style="font-size:17px;font-weight:700;margin-top:5px;">
+                    {{ credit.rating }}
+                </div>
+
+                <div style="font-size:12px;color:var(--text-muted);margin-top:8px;">
+                    Thang điểm từ 300 đến 850
+                </div>
+
+            </div>
+
+            <div class="budget-row">
+                <div class="budget-row-header">
+                    <span>Thu nhập hàng tháng</span>
+                    <strong>
+                        {{ "{:,.0f}".format(credit.income) }}đ
+                    </strong>
+                </div>
+            </div>
+
+            <div class="budget-row">
+                <div class="budget-row-header">
+                    <span>Chi tiêu trung bình</span>
+                    <strong>
+                        {{ "{:,.0f}".format(credit.expense) }}đ
+                    </strong>
+                </div>
+            </div>
+
+            <div class="budget-row">
+                <div class="budget-row-header">
+                    <span>Tỷ lệ tiết kiệm</span>
+                    <strong>{{ credit.savings_rate }}%</strong>
+                </div>
+            </div>
+
+        </div>
+
+
+        <!-- 2. SCORE EXPLANATION -->
+        <div class="chart-card">
+
+            <div class="chart-card-title">
+                <i class="fa-solid fa-magnifying-glass-chart"
+                   style="color:var(--accent);"></i>
+                Giải thích điểm tín dụng
+            </div>
+
+            {% for reason in credit.reasons %}
+
+            <div style="padding:12px 0;border-bottom:1px solid var(--border);">
+
+                <i class="fa-solid fa-circle-check"
+                   style="color:#10b981;margin-right:8px;"></i>
+
+                <span style="font-size:13px;">
+                    {{ reason }}
+                </span>
+
+            </div>
+
+            {% endfor %}
+
+            <p style="font-size:11px;color:var(--text-muted);margin-top:15px;">
+                Điểm tín dụng được tính bằng mô hình thử nghiệm
+                của FinLab, không phải điểm CIC chính thức.
+            </p>
+
+        </div>
+
+
+        <!-- 3. CREDIT CARD WARNING -->
+        <div class="chart-card">
+
+            <div class="chart-card-title">
+                <i class="fa-solid fa-triangle-exclamation"
+                   style="color:#ef4444;"></i>
+                Cảnh báo bẫy thẻ tín dụng
+            </div>
+
+            <div style="background:rgba(239,68,68,0.08);
+                        border-radius:12px;padding:15px;">
+
+                <h4 style="color:#ef4444;margin-bottom:10px;">
+                    Thanh toán tối thiểu không có nghĩa là hết nợ!
+                </h4>
+
+                <p style="font-size:13px;line-height:1.7;">
+                    Khi chỉ thanh toán số tiền tối thiểu,
+                    phần dư nợ còn lại có thể tiếp tục phát sinh lãi.
+                    Điều này khiến tổng chi phí vay tăng lên.
+                </p>
+
+                <div style="margin-top:12px;font-size:13px;font-weight:700;">
+                    <i class="fa-solid fa-lightbulb"
+                       style="color:#f59e0b;"></i>
+                    Khuyến nghị: Thanh toán toàn bộ dư nợ sao kê
+                    đúng hạn nếu có khả năng.
+                </div>
+
+            </div>
+
+        </div>
+
+
+        <!-- 4. WHAT-IF LOAN -->
+        <div class="chart-card">
+
+            <div class="chart-card-title">
+                <i class="fa-solid fa-laptop"
+                   style="color:var(--accent);"></i>
+                What-If: Vay Laptop AI
+            </div>
+
+            <p class="chart-card-sub">
+                Mô phỏng tác động của khoản vay 25 triệu đồng
+                đến khả năng tài chính cá nhân.
+            </p>
+
+            <div style="background:var(--accent-light);
+                        padding:18px;border-radius:14px;
+                        text-align:center;margin:15px 0;">
+
+                <div style="font-size:12px;color:var(--text-muted);">
+                    Số tiền vay dự kiến
+                </div>
+
+                <div style="font-size:30px;font-weight:900;color:var(--accent);">
+                    25.000.000đ
+                </div>
+
+                <div style="font-size:12px;">
+                    Laptop AI
+                </div>
+
+            </div>
+
+
+            <!-- SIMULATION FORM -->
+            <form method="GET" action="{{ url_for('credit') }}">
+
+                <label style="font-size:13px;font-weight:700;">
+                    Lãi suất năm (%)
+                </label>
+
+                <input
+                    type="number"
+                    name="rate"
+                    value="{{ annual_rate }}"
+                    min="0"
+                    step="0.1"
+                    required
+                    style="width:100%;padding:12px;
+                           border:1px solid var(--border);
+                           border-radius:10px;margin:8px 0 15px;
+                           background:var(--bg-card);
+                           color:var(--text-primary);"
+                >
+
+                <label style="font-size:13px;font-weight:700;">
+                    Thời hạn vay
+                </label>
+
+                <select
+                    name="months"
+                    style="width:100%;padding:12px;
+                           border:1px solid var(--border);
+                           border-radius:10px;margin:8px 0 15px;
+                           background:var(--bg-card);
+                           color:var(--text-primary);"
+                >
+
+                    {% for m in [6,12,18,24,36] %}
+
+                    <option value="{{ m }}"
+                        {% if months == m %}selected{% endif %}>
+                        {{ m }} tháng
+                    </option>
+
+                    {% endfor %}
+
+                </select>
+
+
+                <label style="font-size:13px;font-weight:700;">
+                    Nghĩa vụ nợ hiện tại/tháng (VNĐ)
+                </label>
+
+                <input
+                    type="number"
+                    name="existing_debt"
+                    value="{{ existing_debt }}"
+                    min="0"
+                    required
+                    style="width:100%;padding:12px;
+                           border:1px solid var(--border);
+                           border-radius:10px;margin:8px 0 18px;
+                           background:var(--bg-card);
+                           color:var(--text-primary);"
+                >
+
+                <button
+                    type="submit"
+                    style="width:100%;padding:14px;
+                           background:var(--accent);
+                           color:white;border:none;
+                           border-radius:12px;
+                           font-weight:800;cursor:pointer;"
+                >
+                    <i class="fa-solid fa-calculator"></i>
+                    Mô phỏng khoản vay
+                </button>
+
+            </form>
+
+        </div>
+
+
+        <!-- 5. LOAN RESULTS -->
+        <div class="chart-card">
+
+            <div class="chart-card-title">
+                <i class="fa-solid fa-chart-line"
+                   style="color:var(--accent);"></i>
+                Kết quả mô phỏng khoản vay
+            </div>
+
+            <div class="budget-row">
+                <div class="budget-row-header">
+                    <span>Tiền trả hàng tháng (EMI)</span>
+                    <strong style="color:var(--accent);">
+                        {{ "{:,.0f}".format(emi) }}đ
+                    </strong>
+                </div>
+            </div>
+
+            <div class="budget-row">
+                <div class="budget-row-header">
+                    <span>Tổng tiền phải trả</span>
+                    <strong>
+                        {{ "{:,.0f}".format(total_payment) }}đ
+                    </strong>
+                </div>
+            </div>
+
+            <div class="budget-row">
+                <div class="budget-row-header">
+                    <span>Tổng tiền lãi</span>
+                    <strong style="color:#ef4444;">
+                        {{ "{:,.0f}".format(total_interest) }}đ
+                    </strong>
+                </div>
+            </div>
+
+            <div style="height:1px;background:var(--border);
+                        margin:18px 0;"></div>
+
+            <h4 style="margin-bottom:15px;">
+                Debt-to-Income Ratio (DTI)
+            </h4>
+
+            <div class="budget-row">
+                <div class="budget-row-header">
+                    <span>DTI trước khi vay</span>
+                    <strong>{{ dti_before }}%</strong>
+                </div>
+            </div>
+
+            <div class="budget-row">
+                <div class="budget-row-header">
+                    <span>DTI sau khi vay</span>
+                    <strong style="color:#ef4444;">
+                        {{ dti_after }}%
+                    </strong>
+                </div>
+            </div>
+
+            <div style="margin-top:18px;padding:15px;
+                        background:var(--accent-light);
+                        border-radius:12px;">
+
+                <div style="font-size:12px;color:var(--text-muted);">
+                    Đánh giá khả năng trả nợ
+                </div>
+
+                <div style="font-weight:800;margin-top:5px;">
+                    {{ loan_status }}
+                </div>
+
+            </div>
+
+        </div>
+
+        <div style="text-align:center;padding:20px;
+                    color:var(--text-muted);font-size:11px;">
+            FINLAB AI — Alternative Credit Scoring
+        </div>
+
+    </div>
+</div>
+
+{% endblock %}

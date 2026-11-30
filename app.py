@@ -27,7 +27,7 @@ try:
 except ImportError:
     pass
 
-from flask import Flask, render_template, request, redirect, url_for, session, jsonify, send_file
+from flask import Flask, render_template, request, redirect, url_for, session, jsonify, send_file, abort
 try:
     import qrcode
 except ImportError:
@@ -64,6 +64,10 @@ from modules.ai_categorizer import (
     remove_accents
 )
 from modules.health_scoring import compute_financial_health, suggest_ratio_by_income
+from modules.credit_scoring import (
+    calculate_credit_score,
+    calculate_emi
+)
 from modules.chatbot_ai import generate_chatbot_response
 from modules.otp_service import (
     generate_otp,
@@ -2014,6 +2018,90 @@ def analytics():
         transactions=enriched_txns,
         health=health_data
     )
+# ==========================================================================
+# CREDIT SCORING & WHAT-IF LOAN
+# ==========================================================================
+
+@app.route('/credit', methods=['GET'])
+@login_required
+def credit():
+
+    user = get_current_user() or session['user']
+
+    # Lấy dữ liệu giao dịch
+    transactions, health_data = get_financial_data()
+
+    # Lấy thu nhập hàng tháng
+    monthly_income = float(user.get('monthly_income') or 0)
+
+    # 1. Chấm điểm tín dụng
+    credit_data = calculate_credit_score(
+        transactions,
+        monthly_income
+    )
+
+    # 2. Thông số mô phỏng khoản vay
+    principal = 25000000
+
+    annual_rate = float(request.args.get('rate', 12))
+    months = int(request.args.get('months', 24))
+    existing_debt = float(request.args.get('existing_debt', 0))
+
+    # Kiểm tra thông số đầu vào
+    if annual_rate < 0 or months not in [6, 12, 18, 24, 36] or existing_debt < 0:
+        abort(400)
+
+    # 3. Tính EMI
+    emi = calculate_emi(
+        principal,
+        annual_rate,
+        months
+    )
+
+    # 4. Tính DTI trước và sau khi vay
+    dti_before = (
+        existing_debt / monthly_income * 100
+        if monthly_income > 0 else 0
+    )
+
+    dti_after = (
+        (existing_debt + emi) / monthly_income * 100
+        if monthly_income > 0 else 0
+    )
+
+    # 5. Đánh giá khả năng trả nợ
+    if monthly_income <= 0:
+        loan_status = "Chưa đủ dữ liệu thu nhập"
+
+    elif dti_after <= 30:
+        loan_status = "Khả năng chi trả tốt"
+
+    elif dti_after <= 40:
+        loan_status = "Cần cân nhắc"
+
+    else:
+        loan_status = "Rủi ro tài chính cao"
+
+    # 6. Tổng chi phí khoản vay
+    total_payment = emi * months
+    total_interest = total_payment - principal
+
+    return render_template(
+        'credit.html',
+        user=user,
+        credit=credit_data,
+        principal=principal,
+        annual_rate=annual_rate,
+        months=months,
+        existing_debt=existing_debt,
+        emi=emi,
+        dti_before=round(dti_before, 2),
+        dti_after=round(dti_after, 2),
+        loan_status=loan_status,
+        total_payment=total_payment,
+        total_interest=total_interest
+    )
+
 
 # ==========================================================================
 # 7. Goals
