@@ -65,8 +65,9 @@ from modules.ai_categorizer import (
 )
 from modules.health_scoring import compute_financial_health, suggest_ratio_by_income
 from modules.credit_scoring import (
-    calculate_credit_score,
-    calculate_emi
+    compute_credit_profile,
+    simulate_loan,
+    monthly_debt_obligation,
 )
 from modules.chatbot_ai import generate_chatbot_response
 from modules.otp_service import (
@@ -85,6 +86,7 @@ from modules.database import (
     session_scope,
     BankConsent,
     AuditLog,
+    CreditAccount,
 )
 
 app = Flask(__name__)
@@ -519,50 +521,63 @@ def _get_latest_ocr_receipt_context(user, enriched_txns):
     }
 
 
+SEED_DEMO_CREDIT_CARD = True
+
+def _load_credit_accounts(user):
+    """Đọc thẻ/khoản vay của user từ bảng credit_accounts -> list dict."""
+    user_id = (user or {}).get('id')
+    if not user_id:
+        return []
+    with session_scope() as db:
+        rows = db.query(CreditAccount).filter(
+            CreditAccount.user_id == user_id,
+            CreditAccount.status == "ACTIVE",
+        ).order_by(CreditAccount.id).all()
+
+        # Tạo thẻ mẫu 1 lần cho tài khoản demo để test bằng mắt
+        if (not rows and SEED_DEMO_CREDIT_CARD
+                and (user or {}).get('username') == 'nguyen_van_a'):
+            db.add(CreditAccount(
+                id=f"CRD_{uuid.uuid4().hex[:16]}",
+                user_id=user_id,
+                account_name="Techcombank Visa Signature",
+                account_type="CREDIT_CARD",
+                credit_limit=30000000,
+                current_debt=6500000,
+                apr_percent=30.0,
+                statement_day=15,
+                due_day=5,
+                status="ACTIVE",
+            ))
+            db.flush()
+            rows = db.query(CreditAccount).filter(
+                CreditAccount.user_id == user_id,
+                CreditAccount.status == "ACTIVE",
+            ).order_by(CreditAccount.id).all()
+
+        return [{
+            "id": r.id,
+            "account_name": r.account_name,
+            "account_type": r.account_type,
+            "credit_limit": r.credit_limit,
+            "current_debt": r.current_debt,
+            "apr_percent": r.apr_percent,
+            "statement_day": r.statement_day,
+            "due_day": r.due_day,
+            "status": r.status,
+        } for r in rows]
+
+
 def _get_credit_profile_context(user, enriched_txns, health_data):
-    """
-    Tính hồ sơ tín dụng dòng tiền (300-850) và mô phỏng DTI/EMI chuẩn từ modules/credit_scoring.py
-    để đồng bộ số liệu giữa trang /credit, Dashboard và Chatbot AI.
-    """
+    """Hồ sơ tín dụng cho dashboard + chatbot. Trả None nếu lỗi để không làm sập app."""
     try:
-        monthly_income = float((user or {}).get('monthly_income') or (health_data or {}).get('income') or 0)
-        credit_data = calculate_credit_score(enriched_txns or [], monthly_income)
-        sample_principal = 25000000
-        sample_emi = calculate_emi(sample_principal, 12, 24)
-        dti_ratio = round((sample_emi / monthly_income) * 100, 2) if monthly_income > 0 else 0
-        max_safe_emi = int(round(monthly_income * 0.35)) if monthly_income > 0 else 0
-        reasons = credit_data.get('reasons') or []
-        if monthly_income <= 0:
-            advice = "Hãy cập nhật thu nhập hàng tháng để AI đánh giá chính xác điểm tín dụng và hạn mức trả góp an toàn."
-        elif dti_ratio <= 30:
-            advice = (
-                f"Với khoản vay mẫu Laptop 25tr (12%/năm, 24 tháng), trả góp chỉ ~{sample_emi:,.0f}đ/tháng "
-                f"(DTI ~{dti_ratio}% ≤ 30% — khả năng chi trả tốt). Luôn thanh toán toàn bộ dư nợ thẻ tín dụng đúng hạn."
-            )
-        elif dti_ratio <= 35:
-            advice = (
-                f"Khoản vay mẫu 25tr có EMI ~{sample_emi:,.0f}đ/tháng (DTI ~{dti_ratio}%). "
-                f"Nên cắt giảm rò rỉ chi tiêu và giữ DTI dưới 35% thu nhập."
-            )
-        else:
-            advice = (
-                f"DTI dự kiến ~{dti_ratio}% vượt ngưỡng an toàn 35%. "
-                f"Hãy kéo dài kỳ hạn hoặc tăng tích lũy trước khi vay mới."
-            )
-        return {
-            'score': credit_data.get('score', 300),
-            'grade': credit_data.get('rating', 'Trung bình'),
-            'rating': credit_data.get('rating', 'Trung bình'),
-            'income': credit_data.get('income', monthly_income),
-            'expense': credit_data.get('expense', 0),
-            'savings_rate': credit_data.get('savings_rate', 0),
-            'expense_ratio': credit_data.get('expense_ratio', 0),
-            'dti_ratio': dti_ratio,
-            'max_safe_emi': max_safe_emi,
-            'sample_laptop_emi': sample_emi,
-            'reasons': reasons,
-            'advice': advice,
-        }
+        accounts = _load_credit_accounts(user)
+        return compute_credit_profile(
+            user=user,
+            transactions=enriched_txns,
+            health_data=health_data,
+            credit_accounts=accounts,
+        )
     except Exception:
         return None
 
@@ -2055,88 +2070,157 @@ def analytics():
         health=health_data
     )
 # ==========================================================================
-# CREDIT SCORING & WHAT-IF LOAN
+# CREDIT SCORING & WHAT-IF LOAN  (TECH-09)
 # ==========================================================================
-
 @app.route('/credit', methods=['GET'])
 @login_required
 def credit():
-
     user = get_current_user() or session['user']
-
-    # Lấy dữ liệu giao dịch
     transactions, health_data = get_financial_data()
-
-    # Lấy thu nhập hàng tháng
-    monthly_income = float(user.get('monthly_income') or 0)
-
-    # 1. Chấm điểm tín dụng
-    credit_data = calculate_credit_score(
-        transactions,
-        monthly_income
-    )
-
-    # 2. Thông số mô phỏng khoản vay
-    principal = 25000000
-
-    annual_rate = float(request.args.get('rate', 12))
-    months = int(request.args.get('months', 24))
-    existing_debt = float(request.args.get('existing_debt', 0))
-
-    # Kiểm tra thông số đầu vào
-    if annual_rate < 0 or months not in [6, 12, 18, 24, 36] or existing_debt < 0:
-        abort(400)
-
-    # 3. Tính EMI
-    emi = calculate_emi(
-        principal,
-        annual_rate,
-        months
-    )
-
-    # 4. Tính DTI trước và sau khi vay
-    dti_before = (
-        existing_debt / monthly_income * 100
-        if monthly_income > 0 else 0
-    )
-
-    dti_after = (
-        (existing_debt + emi) / monthly_income * 100
-        if monthly_income > 0 else 0
-    )
-
-    # 5. Đánh giá khả năng trả nợ
-    if monthly_income <= 0:
-        loan_status = "Chưa đủ dữ liệu thu nhập"
-
-    elif dti_after <= 30:
-        loan_status = "Khả năng chi trả tốt"
-
-    elif dti_after <= 40:
-        loan_status = "Cần cân nhắc"
-
-    else:
-        loan_status = "Rủi ro tài chính cao"
-
-    # 6. Tổng chi phí khoản vay
-    total_payment = emi * months
-    total_interest = total_payment - principal
-
-    return render_template(
-        'credit.html',
+    accounts = _load_credit_accounts(user)
+    profile = compute_credit_profile(
         user=user,
-        credit=credit_data,
-        principal=principal,
-        annual_rate=annual_rate,
-        months=months,
-        existing_debt=existing_debt,
-        emi=emi,
-        dti_before=round(dti_before, 2),
-        dti_after=round(dti_after, 2),
-        loan_status=loan_status,
-        total_payment=total_payment,
-        total_interest=total_interest
+        transactions=transactions,
+        health_data=health_data,
+        credit_accounts=accounts,
     )
+    return render_template('credit.html', user=user, profile=profile)
+
+
+@app.route('/api/credit/cards', methods=['POST'])
+@login_required
+def api_credit_cards():
+    """Thêm mới (không có 'id') hoặc cập nhật (có 'id') thẻ tín dụng / khoản trả góp."""
+    user = get_current_user() or session['user']
+    data = request.get_json(silent=True) or {}
+
+    name = str(data.get('name') or '').strip()
+    acc_type = str(data.get('type') or 'CREDIT_CARD').upper()
+    card_id = str(data.get('id') or '').strip()
+
+    def _int(key, default=None):
+        val = _parse_vnd_amount(data.get(key), default)
+        return val
+
+    credit_limit = _int('limit')
+    current_debt = _int('debt', 0)
+    try:
+        apr = float(data.get('apr') if data.get('apr') not in (None, '') else 30)
+    except (TypeError, ValueError):
+        apr = -1
+    due_day = _int('due_day', 1)
+    statement_day = _int('statement_day', None)
+
+    # --- Kiểm tra dữ liệu đầu vào ---
+    if not name or len(name) > 200:
+        return jsonify({"success": False, "message": "Vui lòng nhập tên thẻ (tối đa 200 ký tự)."}), 400
+    if acc_type not in ('CREDIT_CARD', 'INSTALLMENT'):
+        return jsonify({"success": False, "message": "Loại tài khoản không hợp lệ."}), 400
+    if credit_limit is None or credit_limit <= 0 or credit_limit > 10_000_000_000:
+        return jsonify({"success": False, "message": "Hạn mức phải lớn hơn 0."}), 400
+    if current_debt is None or current_debt < 0 or current_debt > 10_000_000_000:
+        return jsonify({"success": False, "message": "Dư nợ không hợp lệ."}), 400
+    if apr < 0 or apr > 100:
+        return jsonify({"success": False, "message": "Lãi suất năm phải từ 0 đến 100%."}), 400
+    if due_day is None or not 1 <= due_day <= 31:
+        return jsonify({"success": False, "message": "Ngày đến hạn phải từ 1 đến 31."}), 400
+    if statement_day is not None and not 1 <= statement_day <= 31:
+        return jsonify({"success": False, "message": "Ngày sao kê phải từ 1 đến 31."}), 400
+
+    # Điểm TRƯỚC khi thay đổi (để UI hiện "điểm tụt/tăng")
+    transactions, health_data = get_financial_data()
+    before = compute_credit_profile(user, transactions, health_data, _load_credit_accounts(user))
+
+    with session_scope() as db:
+        if card_id:
+            acc = db.query(CreditAccount).filter(
+                CreditAccount.id == card_id,
+                CreditAccount.user_id == user['id'],   # chỉ sửa thẻ của chính mình
+            ).first()
+            if acc is None:
+                return jsonify({"success": False, "message": "Không tìm thấy thẻ cần cập nhật."}), 404
+            old_debt = acc.current_debt
+            acc.account_name = name
+            acc.account_type = acc_type
+            acc.credit_limit = credit_limit
+            acc.current_debt = current_debt
+            acc.apr_percent = apr
+            acc.statement_day = statement_day
+            acc.due_day = due_day
+            action = "Cập nhật thẻ tín dụng"
+            details = f"{name}: dư nợ {old_debt:,} -> {current_debt:,} VNĐ, hạn mức {credit_limit:,} VNĐ, APR {apr}%"
+        else:
+            card_id = f"CRD_{uuid.uuid4().hex[:16]}"
+            db.add(CreditAccount(
+                id=card_id, user_id=user['id'], account_name=name, account_type=acc_type,
+                credit_limit=credit_limit, current_debt=current_debt, apr_percent=apr,
+                statement_day=statement_day, due_day=due_day, status="ACTIVE",
+            ))
+            action = "Thêm thẻ tín dụng"
+            details = f"{name}: dư nợ {current_debt:,} VNĐ / hạn mức {credit_limit:,} VNĐ, APR {apr}%"
+
+    log_action(
+        actor=user['username'],
+        action=action,
+        target=name,
+        result="Success",
+        details=details,
+        ip=request.remote_addr or "127.0.0.1",
+    )
+
+    after = compute_credit_profile(user, transactions, health_data, _load_credit_accounts(user))
+    return jsonify({
+        "success": True,
+        "message": "Đã lưu thẻ tín dụng.",
+        "id": card_id,
+        "score_before": before['score'],
+        "score_after": after['score'],
+        "grade_after": after['grade'],
+        "dti_after": after['dti_ratio'],
+    })
+
+
+@app.route('/api/credit/simulate', methods=['POST'])
+@login_required
+def api_credit_simulate():
+    """What-If khoản vay: chỉ tính thử, KHÔNG lưu gì vào database."""
+    user = get_current_user() or session['user']
+    data = request.get_json(silent=True) or {}
+
+    principal = _parse_vnd_amount(data.get('principal'))
+    try:
+        months = int(data.get('months'))
+        rate = float(data.get('rate'))
+    except (TypeError, ValueError):
+        return jsonify({"success": False, "message": "Kỳ hạn hoặc lãi suất không hợp lệ."}), 400
+
+    if principal is None or principal <= 0 or principal > 10_000_000_000:
+        return jsonify({"success": False, "message": "Số tiền vay phải lớn hơn 0."}), 400
+    if not 1 <= months <= 120:
+        return jsonify({"success": False, "message": "Kỳ hạn phải từ 1 đến 120 tháng."}), 400
+    if not 0 <= rate <= 100:
+        return jsonify({"success": False, "message": "Lãi suất phải từ 0 đến 100%/năm."}), 400
+
+    transactions, health_data = get_financial_data()
+    accounts = _load_credit_accounts(user)
+    profile = compute_credit_profile(user, transactions, health_data, accounts)
+
+    try:
+        result = simulate_loan(
+            principal=principal,
+            months=months,
+            annual_rate=rate,
+            monthly_income=user.get('monthly_income') or 0,
+            existing_monthly_debt=monthly_debt_obligation(accounts),
+            budget_ratio=user.get('budget_ratio'),
+            avg_needs=profile['avg_needs'],
+            avg_wants=profile['avg_wants'],
+        )
+    except ValueError as exc:
+        return jsonify({"success": False, "message": str(exc)}), 400
+
+    return jsonify({"success": True, "result": result})
+
 
 
 # ==========================================================================
