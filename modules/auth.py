@@ -26,6 +26,10 @@ from modules.audit_logger import log_action
 def _json_load(raw, fallback):
     if not raw:
         return fallback
+    try:
+        return json.loads(raw)
+    except (TypeError, ValueError):
+        return fallback
 
 
 def _password_fields(password):
@@ -34,10 +38,6 @@ def _password_fields(password):
     if len(parts) != 3:
         raise ValueError("Password hashing returned an unsupported format.")
     return password_hash, parts[1].encode("utf-8")
-    try:
-        return json.loads(raw)
-    except (TypeError, ValueError):
-        return fallback
 
 
 def _user_dict(db, row):

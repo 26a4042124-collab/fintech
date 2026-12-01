@@ -272,5 +272,166 @@ class TestFinLabFixes(unittest.TestCase):
             payload = chat_res.get_json()
             self.assertIn("Highlands Coffee", payload.get("reply", ""))
 
+    def test_11_auth_json_load_hash_and_fernet(self):
+        """QA-02: Kiểm chứng sửa lỗi _json_load, hash mật khẩu & mã hóa Fernet NĐ 13"""
+        from modules.auth import _json_load, _password_fields
+        from modules.open_banking import encrypt_access_token, decrypt_access_token, encrypt_account_number, account_number_hmac
+        from werkzeug.security import check_password_hash
+
+        # 1. _json_load phải parse đúng JSON thay vì trả None
+        self.assertEqual(_json_load('["read_balance","read_transactions"]', []), ["read_balance", "read_transactions"])
+        self.assertEqual(_json_load("", ["default"]), ["default"])
+
+        # 2. Password hash (PBKDF2/scrypt) & verify
+        pw_hash, salt_bytes = _password_fields("FinLab@2026")
+        self.assertNotIn("FinLab@2026", pw_hash)
+        self.assertTrue(len(salt_bytes) > 0)
+        self.assertTrue(check_password_hash(pw_hash, "FinLab@2026"))
+        self.assertFalse(check_password_hash(pw_hash, "wrong_pass"))
+
+        # 3. Fernet AES token & account number encryption + HMAC fingerprint
+        enc_tok = encrypt_access_token("ob_access_token_demo_999")
+        self.assertNotEqual(enc_tok, "ob_access_token_demo_999")
+        self.assertEqual(decrypt_access_token(enc_tok), "ob_access_token_demo_999")
+
+        enc_acc = encrypt_account_number("1028475938")
+        self.assertNotEqual(enc_acc, "1028475938")
+        self.assertEqual(decrypt_access_token(enc_acc), "1028475938")
+        hmac_1 = account_number_hmac("VCB", "1028475938")
+        hmac_2 = account_number_hmac("VCB", "1028475938")
+        self.assertEqual(hmac_1, hmac_2)
+        self.assertNotIn("1028475938", hmac_1)
+
+    def test_12_credit_scoring_emi_and_chatbot_sync(self):
+        """QA-02: Kiểm chứng CreditTech (300-850), What-If EMI/DTI, /credit & đồng bộ Chatbot"""
+        from modules.credit_scoring import calculate_credit_score, calculate_emi
+
+        emi_25m = calculate_emi(25000000, 12, 24)
+        self.assertEqual(emi_25m, 1176837)
+        self.assertEqual(calculate_emi(12000000, 0, 12), 1000000)
+
+        with open(os.path.join(BASE_DIR, "data", "mock_transactions.json"), "r", encoding="utf-8") as f:
+            txns = json.load(f)
+        score_info = calculate_credit_score(txns, 18000000)
+        self.assertGreaterEqual(score_info["score"], 300)
+        self.assertLessEqual(score_info["score"], 850)
+
+        app.config["TESTING"] = True
+        with app.test_client() as client:
+            client.post("/login", data={"username": "nguyen_van_a", "password": "password123"}, follow_redirects=True)
+            res = client.get("/credit")
+            self.assertEqual(res.status_code, 200)
+            html = res.data.decode("utf-8")
+            self.assertIn(str(score_info["score"]), html)
+            self.assertIn("1,176,837", html)
+
+            # Kiểm tra validation đầu vào sai (months không hợp lệ -> 400)
+            bad = client.get("/credit?months=99")
+            self.assertEqual(bad.status_code, 400)
+
+            # Chatbot phải lấy đúng điểm tín dụng thật từ credit_scoring.py
+            chat_res = client.post("/api/chat", json={"message": "Điểm tín dụng của tôi bao nhiêu?"})
+            self.assertEqual(chat_res.status_code, 200)
+            reply = chat_res.get_json().get("reply", "")
+            self.assertIn(f"{score_info['score']}/850", reply)
+
+    def test_13_pis_autosave_smartotp_flow(self):
+        """QA-02: Kiểm chứng luồng Open Banking PIS Auto-Save + SmartOTP 6 số & ACID SQLite"""
+        import app as app_mod
+        from modules.database import BankConsent, SavingsGoal, SessionLocal, Transaction, User, Wallet, session_scope
+
+        app.config["TESTING"] = True
+        with SessionLocal() as db:
+            u = db.query(User).filter_by(username="nguyen_van_a").first()
+            w = db.query(Wallet).filter_by(user_id=u.id, wallet_type="BANK").first()
+            g = db.query(SavingsGoal).filter_by(user_id=u.id).first()
+            c_row = db.query(BankConsent).filter_by(consent_id=w.consent_id).first()
+            wallet_id, goal_id, consent_id = w.id, g.id, c_row.consent_id
+            orig_scopes, orig_bal, orig_goal = c_row.scopes, w.current_balance, g.current_amount
+
+        try:
+            with app.test_client() as client:
+                client.post("/login", data={"username": "nguyen_van_a", "password": "password123"}, follow_redirects=True)
+
+                # 1. Chưa có quyền initiate_payment -> chặn 403
+                r_denied = client.post("/api/pis/create", json={"method": "auto_save", "wallet_id": wallet_id, "goal_id": goal_id})
+                self.assertEqual(r_denied.status_code, 403)
+
+                # 2. Cấp tạm quyền initiate_payment -> tạo lệnh Auto-Save 20% thành công
+                with session_scope() as db:
+                    c_row = db.query(BankConsent).filter_by(consent_id=consent_id).first()
+                    sc = json.loads(c_row.scopes or "[]")
+                    if "initiate_payment" not in sc:
+                        sc.append("initiate_payment")
+                        c_row.scopes = json.dumps(sc)
+
+                r_create = client.post("/api/pis/create", json={"method": "auto_save", "wallet_id": wallet_id, "goal_id": goal_id})
+                self.assertEqual(r_create.status_code, 200)
+                create_data = r_create.get_json()
+                self.assertTrue(create_data["success"])
+                self.assertEqual(create_data["amount"], 3600000)
+                pid = create_data["payment_id"]
+
+                # 3. Nhập sai OTP -> 400
+                r_wrong = client.post("/api/pis/confirm", json={"payment_id": pid, "otp": "000000"})
+                if app_mod.PIS_PENDING_PAYMENTS[pid]["otp"] != "000000":
+                    self.assertEqual(r_wrong.status_code, 400)
+
+                # 4. Nhập đúng SmartOTP -> 200, trừ ví & cộng hũ mục tiêu
+                real_otp = app_mod.PIS_PENDING_PAYMENTS[pid]["otp"]
+                r_ok = client.post("/api/pis/confirm", json={"payment_id": pid, "otp": real_otp})
+                self.assertEqual(r_ok.status_code, 200)
+                ok_data = r_ok.get_json()
+                self.assertTrue(ok_data["success"])
+                self.assertEqual(ok_data["wallet_balance"], orig_bal - 3600000)
+                self.assertEqual(ok_data["goal_amount"], orig_goal + 3600000)
+        finally:
+            with session_scope() as db:
+                db.query(Transaction).filter(Transaction.source == "PIS_SAVINGS").delete()
+                c_row = db.query(BankConsent).filter_by(consent_id=consent_id).first()
+                c_row.scopes = orig_scopes
+                w_row = db.query(Wallet).filter_by(id=wallet_id).first()
+                w_row.current_balance = orig_bal
+                g_row = db.query(SavingsGoal).filter_by(id=goal_id).first()
+                g_row.current_amount = orig_goal
+
+    def test_14_sqlite_acid_baseline_integrity(self):
+        """QA-02: Kiểm chứng 10 bảng SQLite & số liệu baseline nguyen_van_a (35 GD, dư ròng 4.451.000đ)"""
+        from sqlalchemy import inspect as sa_inspect
+        from modules.database import engine
+
+        tables = set(sa_inspect(engine).get_table_names())
+        expected_tables = {
+            "users", "bank_consents", "wallets", "categories", "transactions",
+            "category_budgets", "savings_goals", "credit_accounts", "audit_logs", "system_settings"
+        }
+        self.assertTrue(expected_tables.issubset(tables))
+
+        app.config["TESTING"] = True
+        with app.test_client() as client:
+            client.post("/login", data={"username": "nguyen_van_a", "password": "password123"}, follow_redirects=True)
+            txns_res = client.get("/api/transactions")
+            self.assertEqual(txns_res.status_code, 200)
+            payload = txns_res.get_json()
+            self.assertEqual(payload["total"], 35)
+            health = compute_financial_health(payload["transactions"])
+            self.assertEqual(health["income"], 18000000)
+            self.assertEqual(health["total_expense"], 13549000)
+            self.assertEqual(health["net_remaining"], 4451000)
+
+    def test_15_dashboard_and_menu_sync(self):
+        """QA-02: Kiểm chứng Dashboard không lặp nút & đồng bộ đủ OCR, Credit AI, Chatbot"""
+        app.config["TESTING"] = True
+        with app.test_client() as client:
+            client.post("/login", data={"username": "nguyen_van_a", "password": "password123"}, follow_redirects=True)
+            dash = client.get("/dashboard")
+            self.assertEqual(dash.status_code, 200)
+            html = dash.data.decode("utf-8")
+            self.assertIn("Quét hóa đơn OCR", html)
+            self.assertIn("Điểm tín dụng AI", html)
+            self.assertIn("Chấm điểm tín dụng AI", html)
+            self.assertIn("/850", html)
+            self.assertIn("Trợ lý AI FinLab", html)
+
 if __name__ == "__main__":
     unittest.main()

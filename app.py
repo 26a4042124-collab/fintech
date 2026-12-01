@@ -521,12 +521,48 @@ def _get_latest_ocr_receipt_context(user, enriched_txns):
 
 def _get_credit_profile_context(user, enriched_txns, health_data):
     """
-    Móc nối an toàn với phân hệ CreditTech (modules/credit_scoring.py) khi đã được tích hợp.
-    Trả về None nếu module chưa tồn tại để không làm gián đoạn ứng dụng.
+    Tính hồ sơ tín dụng dòng tiền (300-850) và mô phỏng DTI/EMI chuẩn từ modules/credit_scoring.py
+    để đồng bộ số liệu giữa trang /credit, Dashboard và Chatbot AI.
     """
     try:
-        from modules.credit_scoring import compute_credit_profile
-        return compute_credit_profile(user=user, transactions=enriched_txns, health_data=health_data)
+        monthly_income = float((user or {}).get('monthly_income') or (health_data or {}).get('income') or 0)
+        credit_data = calculate_credit_score(enriched_txns or [], monthly_income)
+        sample_principal = 25000000
+        sample_emi = calculate_emi(sample_principal, 12, 24)
+        dti_ratio = round((sample_emi / monthly_income) * 100, 2) if monthly_income > 0 else 0
+        max_safe_emi = int(round(monthly_income * 0.35)) if monthly_income > 0 else 0
+        reasons = credit_data.get('reasons') or []
+        if monthly_income <= 0:
+            advice = "Hãy cập nhật thu nhập hàng tháng để AI đánh giá chính xác điểm tín dụng và hạn mức trả góp an toàn."
+        elif dti_ratio <= 30:
+            advice = (
+                f"Với khoản vay mẫu Laptop 25tr (12%/năm, 24 tháng), trả góp chỉ ~{sample_emi:,.0f}đ/tháng "
+                f"(DTI ~{dti_ratio}% ≤ 30% — khả năng chi trả tốt). Luôn thanh toán toàn bộ dư nợ thẻ tín dụng đúng hạn."
+            )
+        elif dti_ratio <= 35:
+            advice = (
+                f"Khoản vay mẫu 25tr có EMI ~{sample_emi:,.0f}đ/tháng (DTI ~{dti_ratio}%). "
+                f"Nên cắt giảm rò rỉ chi tiêu và giữ DTI dưới 35% thu nhập."
+            )
+        else:
+            advice = (
+                f"DTI dự kiến ~{dti_ratio}% vượt ngưỡng an toàn 35%. "
+                f"Hãy kéo dài kỳ hạn hoặc tăng tích lũy trước khi vay mới."
+            )
+        return {
+            'score': credit_data.get('score', 300),
+            'grade': credit_data.get('rating', 'Trung bình'),
+            'rating': credit_data.get('rating', 'Trung bình'),
+            'income': credit_data.get('income', monthly_income),
+            'expense': credit_data.get('expense', 0),
+            'savings_rate': credit_data.get('savings_rate', 0),
+            'expense_ratio': credit_data.get('expense_ratio', 0),
+            'dti_ratio': dti_ratio,
+            'max_safe_emi': max_safe_emi,
+            'sample_laptop_emi': sample_emi,
+            'reasons': reasons,
+            'advice': advice,
+        }
     except Exception:
         return None
 
