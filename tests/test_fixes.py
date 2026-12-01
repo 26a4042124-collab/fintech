@@ -316,37 +316,49 @@ class TestFinLabFixes(unittest.TestCase):
         self.assertNotIn("1028475938", hmac_1)
 
     def test_12_credit_scoring_emi_and_chatbot_sync(self):
-        """QA-02: Kiểm chứng CreditTech (300-850), What-If EMI/DTI, /credit & đồng bộ Chatbot"""
-        from modules.credit_scoring import calculate_credit_score, calculate_emi
+        """QA-02: Kiểm chứng CreditTech mới (compute_credit_profile, /api/credit/simulate, /credit & đồng bộ Chatbot)"""
+        from app import _load_credit_accounts
+        from modules.credit_scoring import calculate_emi, compute_credit_profile
 
         emi_25m = calculate_emi(25000000, 12, 24)
         self.assertEqual(emi_25m, 1176837)
         self.assertEqual(calculate_emi(12000000, 0, 12), 1000000)
 
-        with open(os.path.join(BASE_DIR, "data", "mock_transactions.json"), "r", encoding="utf-8") as f:
-            txns = json.load(f)
-        score_info = calculate_credit_score(txns, 18000000)
-        self.assertGreaterEqual(score_info["score"], 300)
-        self.assertLessEqual(score_info["score"], 850)
-
         app.config["TESTING"] = True
         with app.test_client() as client:
-            _login_demo_session(client)
+            demo_user = _login_demo_session(client)
+            txns_payload = client.get("/api/transactions").get_json()["transactions"]
+            health = compute_financial_health(txns_payload)
+            accounts = _load_credit_accounts(demo_user)
+            profile = compute_credit_profile(demo_user, txns_payload, health, accounts)
+
+            self.assertGreaterEqual(profile["score"], 300)
+            self.assertLessEqual(profile["score"], 850)
+            self.assertIn(profile["grade"], ("A", "B", "C", "D", "E"))
+
+            # 1. Trang /credit hiển thị đúng điểm tín dụng từ compute_credit_profile
             res = client.get("/credit")
             self.assertEqual(res.status_code, 200)
             html = res.data.decode("utf-8")
-            self.assertIn(str(score_info["score"]), html)
-            self.assertIn("1,176,837", html)
+            self.assertIn(str(profile["score"]), html)
 
-            # Kiểm tra validation đầu vào sai (months không hợp lệ -> 400)
-            bad = client.get("/credit?months=99")
+            # 2. API mô phỏng What-If vay Laptop 25tr / 24 tháng / 12%
+            sim_res = client.post("/api/credit/simulate", json={"principal": 25000000, "months": 24, "rate": 12})
+            self.assertEqual(sim_res.status_code, 200)
+            sim_data = sim_res.get_json()
+            self.assertTrue(sim_data["success"])
+            self.assertEqual(sim_data["result"]["emi"], 1176837)
+            self.assertIn("dti_after", sim_data["result"])
+
+            # Kiểm tra validation đầu vào sai (months > 120 -> 400)
+            bad = client.post("/api/credit/simulate", json={"principal": 25000000, "months": 999, "rate": 12})
             self.assertEqual(bad.status_code, 400)
 
-            # Chatbot phải lấy đúng điểm tín dụng thật từ credit_scoring.py
+            # 3. Chatbot phải lấy đúng điểm tín dụng thật từ compute_credit_profile
             chat_res = client.post("/api/chat", json={"message": "Điểm tín dụng của tôi bao nhiêu?"})
             self.assertEqual(chat_res.status_code, 200)
             reply = chat_res.get_json().get("reply", "")
-            self.assertIn(f"{score_info['score']}/850", reply)
+            self.assertIn(f"{profile['score']}/850", reply)
 
     def test_13_pis_autosave_smartotp_flow(self):
         """QA-02: Kiểm chứng luồng Open Banking PIS Auto-Save + SmartOTP 6 số & ACID SQLite"""
