@@ -1,359 +1,491 @@
 {% extends "base.html" %}
+{% block title %}Tín dụng & Vay{% endblock %}
 
-{% block title %}Chấm điểm tín dụng AI{% endblock %}
+{% macro vnd(n) %}{{ '{:,.0f}'.format((n or 0)|float).replace(',', '.') }}đ{% endmacro %}
+{% macro dec(n) %}{{ ((n or 0)|float)|string|replace('.', ',') }}{% endmacro %}
+{% macro trieu(n) %}{{ '{:,.1f}'.format(((n or 0)|float) / 1000000).replace('.', ',') }} triệu{% endmacro %}
 
 {% block body %}
-
 {% set active_page = 'credit' %}
+{% set grade_colors = {'A': '#16A34A', 'B': '#65A30D', 'C': '#F59E0B', 'D': '#EA580C', 'E': '#DC2626'} %}
+{% set gcolor = grade_colors.get(profile.grade, '#F59E0B') %}
+{% set cards = profile.cards.cards %}
+{% set ctotals = profile.cards.totals %}
 
 <div class="app-wrapper">
+  <div class="blob blob-orange" style="opacity:0.10;"></div>
+  <div class="blob blob-gold" style="opacity:0.08;"></div>
 
-    <!-- HEADER -->
-    <div class="status-bar">
-        <span>12:00</span>
-        <div class="status-bar-right">
-            <i class="fa-solid fa-signal"></i>
-            <i class="fa-solid fa-wifi"></i>
-            <i class="fa-solid fa-battery-full"></i>
-        </div>
+  <div class="status-bar">
+    <span>12:00</span>
+    <div class="status-bar-right">
+      <i class="fa-solid fa-signal"></i><i class="fa-solid fa-wifi"></i><i class="fa-solid fa-battery-full"></i>
     </div>
+  </div>
 
-    <div class="top-bar">
-        <a href="{{ url_for('dashboard') }}" class="top-bar-back">
-            <i class="fa-solid fa-arrow-left"></i>
-        </a>
-        <div class="top-bar-title">Credit Scoring AI</div>
-        <div class="top-bar-action">
-            <i class="fa-solid fa-shield-halved"></i>
+  <div class="top-bar">
+    <a href="{{ url_for('dashboard') }}" class="top-bar-back" title="Quay lại"><i class="fa-solid fa-arrow-left"></i></a>
+    <div class="top-bar-title">Tín dụng & Vay</div>
+    <button class="top-bar-action" onclick="openCardModal()" title="Thêm thẻ">
+      <i class="fa-solid fa-plus text-accent"></i>
+    </button>
+  </div>
+
+  <div class="page-content">
+
+    <!-- ==================== KHỐI 1: ĐIỂM TÍN DỤNG ==================== -->
+    <section class="chart-card cr-section">
+      <h3 class="cr-title"><i class="fa-solid fa-gauge-high text-accent"></i> Điểm tín dụng dòng tiền</h3>
+
+      <div class="cr-gauge">
+        <svg width="176" height="176" viewBox="0 0 176 176" style="transform:rotate(-90deg);">
+          <circle cx="88" cy="88" r="76" fill="none" stroke="#F0EEEC" stroke-width="14"/>
+          <circle cx="88" cy="88" r="76" fill="none" stroke="{{ gcolor }}" stroke-width="14" stroke-linecap="round"
+                  stroke-dasharray="{{ ((profile.score - 300) / 550 * 477.5)|round(1) }} 477.5"/>
+        </svg>
+        <div class="cr-gauge-text">
+          <div class="cr-score" id="score-value" style="color:{{ gcolor }};">{{ profile.score }}</div>
+          <div class="cr-muted">trên 850</div>
         </div>
+      </div>
+
+      <div style="text-align:center;margin-bottom:6px;">
+        <span class="cr-grade" style="background:{{ gcolor }};">Hạng {{ profile.grade }}</span>
+        <span class="cr-grade-label">{{ profile.rating }}</span>
+      </div>
+
+      <!-- Thang hạng E-D-C-B-A, chấm tròn là vị trí của bạn -->
+      <div class="cr-scale">
+        <div class="cr-scale-bar">
+          <span style="width:32.7%;background:#DC2626;"></span>
+          <span style="width:18.2%;background:#EA580C;"></span>
+          <span style="width:16.4%;background:#F59E0B;"></span>
+          <span style="width:14.5%;background:#65A30D;"></span>
+          <span style="width:18.2%;background:#16A34A;"></span>
+          <i class="cr-scale-dot" style="left:{{ ((profile.score - 300) / 550 * 100)|round(1) }}%;border-color:{{ gcolor }};"></i>
+        </div>
+        <div class="cr-scale-labels"><span>E</span><span>D</span><span>C</span><span>B</span><span>A</span></div>
+      </div>
+
+      <div class="cr-hint">Chạm vào từng dòng để xem lý do</div>
+
+      {% for c in profile.components %}
+      {% set bar = '#16A34A' if c.level == 'good' else ('#F59E0B' if c.level == 'mid' else '#DC2626') %}
+      <details class="cr-cmp">
+        <summary>
+          <div class="cr-cmp-top">
+            <span class="cr-cmp-name">{{ c.name }}</span>
+            <span class="cr-cmp-pts" style="color:{{ bar }};">{{ c.points|round|int }}<small>/{{ c.max_points|round|int }}</small></span>
+            <i class="fa-solid fa-chevron-down cr-chev"></i>
+          </div>
+          <div class="cr-bar"><span style="width:{{ c.percent }}%;background:{{ bar }};"></span></div>
+        </summary>
+        <p class="cr-note">
+          Trọng số {{ c.weight }}%.
+          {% if c.lost_points > 0 %}<b style="color:#DC2626;">Mất {{ c.lost_points|round|int }} điểm.</b>{% endif %}
+          {{ c.note }}
+        </p>
+      </details>
+      {% endfor %}
+    </section>
+
+    <!-- ==================== KHỐI 2: THẺ TÍN DỤNG ==================== -->
+    <section class="chart-card cr-section">
+      <h3 class="cr-title"><i class="fa-solid fa-credit-card text-accent"></i> Thẻ tín dụng</h3>
+      {% if cards %}
+      <div class="cr-muted" style="margin-bottom:16px;">Đang dùng {{ dec(ctotals.utilization) }}% tổng hạn mức</div>
+      {% endif %}
+
+      {% if not cards %}
+      <div class="cr-empty">
+        <i class="fa-regular fa-credit-card"></i>
+        <div>Chưa có thẻ nào</div>
+      </div>
+      {% endif %}
+
+      {% for card in cards %}
+      {% set ucolor = '#16A34A' if card.level == 'safe' else ('#F59E0B' if card.level == 'warning' else '#DC2626') %}
+      <div class="cr-card">
+        <div class="cr-card-head">
+          <div class="cr-card-name">{{ card.name }}</div>
+          <button class="cr-edit" onclick='openCardModal({{ card|tojson }})' title="Cập nhật nợ">
+            <i class="fa-solid fa-pen"></i>
+          </button>
+        </div>
+
+        <div class="cr-card-debt">{{ vnd(card.debt) }} <small>/ {{ vnd(card.limit) }}</small></div>
+
+        <div class="cr-meter">
+          <span style="width:{{ [card.utilization, 100]|min }}%;background:{{ ucolor }};"></span>
+          <i style="left:30%;" title="Ngưỡng 30%"></i>
+        </div>
+        <div class="cr-pill" style="color:{{ ucolor }};background:{{ ucolor }}1A;">
+          {{ dec(card.utilization) }}% hạn mức · {% if card.over_threshold %}Vượt ngưỡng 30%{% else %}An toàn{% endif %}
+        </div>
+
+        {% if card.debt > 0 %}
+        <div class="cr-compare">
+          <div class="cr-opt cr-opt-bad">
+            <div class="cr-opt-label">Chỉ trả tối thiểu 5%</div>
+            {% if card.scenario_min.never_paid_off %}
+            <div class="cr-opt-big">Không hết nợ</div>
+            {% else %}
+            <div class="cr-opt-big">{{ card.scenario_min.months }} <small>tháng</small></div>
+            {% endif %}
+            <div class="cr-opt-sub">Lãi thêm {{ trieu(card.scenario_min.total_interest) }}</div>
+          </div>
+          <div class="cr-opt cr-opt-good">
+            <div class="cr-opt-label">Trả 100% trước hạn</div>
+            <div class="cr-opt-big">0đ</div>
+            <div class="cr-opt-sub">Không mất lãi</div>
+          </div>
+        </div>
+
+        <details class="cr-more">
+          <summary>Chi tiết <i class="fa-solid fa-chevron-down cr-chev"></i></summary>
+          <p class="cr-note">
+            {{ card.warning }}
+            Giả định: mất miễn lãi, lãi {{ dec(card.scenario_min.apr_used) }}%/năm tính trên toàn bộ dư nợ,
+            trả tối thiểu 5% (ít nhất 50.000đ) mỗi tháng.
+            Đến hạn ngày {{ card.due_day }}{% if card.statement_day %}, sao kê ngày {{ card.statement_day }}{% endif %}.
+          </p>
+        </details>
+        {% endif %}
+      </div>
+      {% endfor %}
+
+      <button class="btn-primary cr-btn" onclick="openCardModal()">
+        <i class="fa-solid fa-plus"></i> Thêm thẻ / Cập nhật nợ
+      </button>
+    </section>
+
+    <!-- ==================== KHỐI 3: WHAT-IF TRẢ GÓP ==================== -->
+    <section class="chart-card cr-section">
+      <h3 class="cr-title"><i class="fa-solid fa-calculator text-accent"></i> Thử vay trả góp</h3>
+      <div class="cr-muted" style="margin-bottom:18px;">Chỉ tính thử, không lưu khoản nợ nào</div>
+
+      <div class="cr-label">Số tiền vay</div>
+      <div class="cr-amount">
+        <input type="text" inputmode="numeric" id="sim-amount" value="11.000.000" autocomplete="off">
+        <span>đ</span>
+      </div>
+      <input type="range" id="sim-range" min="1000000" max="200000000" step="1000000" value="11000000" class="cr-range">
+      <div class="cr-chips">
+        <button type="button" onclick="setAmount(11000000)">11tr <small>Laptop AI</small></button>
+        <button type="button" onclick="setAmount(25000000)">25tr <small>Laptop mới</small></button>
+        <button type="button" onclick="setAmount(50000000)">50tr</button>
+      </div>
+
+      <div class="cr-label">Kỳ hạn</div>
+      <div class="cr-terms" id="term-group">
+        <button type="button" class="term-chip" data-m="6">6 tháng</button>
+        <button type="button" class="term-chip active" data-m="12">12 tháng</button>
+        <button type="button" class="term-chip" data-m="24">24 tháng</button>
+      </div>
+
+      <div class="cr-rate-row">
+        <div class="cr-label" style="margin:0;">Lãi suất</div>
+        <div class="cr-rate">
+          <input type="number" id="sim-rate" value="12" min="0" max="100" step="0.5">
+          <span>%/năm</span>
+        </div>
+      </div>
+
+      <button class="btn-primary cr-btn" id="btn-simulate" onclick="runSimulation()">
+        <i class="fa-solid fa-bolt"></i> Mô phỏng ngay
+      </button>
+
+      <div id="sim-result" style="display:none;"></div>
+    </section>
+
+    <div class="cr-foot">Điểm tham khảo từ dòng tiền, không thay thế điểm CIC chính thức</div>
+  </div>
+
+  {% include "nav_bottom.html" %}
+
+  <!-- ==================== MODAL THÊM / CẬP NHẬT THẺ ==================== -->
+  <div class="modal-overlay" id="modal-card">
+    <div class="modal-box">
+      <div class="bottom-sheet-handle"></div>
+      <div class="modal-header">
+        <div class="modal-title"><i class="fa-solid fa-credit-card text-accent"></i> <span id="card-modal-title">Thêm thẻ</span></div>
+        <button class="modal-close" onclick="closeCardModal()"><i class="fa-solid fa-xmark"></i></button>
+      </div>
+      <div class="modal-body">
+        <input type="hidden" id="card-id">
+        <div class="form-group" style="margin-bottom:14px;">
+          <label class="form-label">Tên thẻ</label>
+          <input type="text" class="form-input" id="card-name" maxlength="200" placeholder="Techcombank Visa Signature">
+        </div>
+        <div class="cr-grid2">
+          <div class="form-group">
+            <label class="form-label">Hạn mức</label>
+            <input type="number" class="form-input" id="card-limit" min="1" step="1000000" placeholder="30000000">
+          </div>
+          <div class="form-group">
+            <label class="form-label">Dư nợ</label>
+            <input type="number" class="form-input" id="card-debt" min="0" step="100000" placeholder="6500000">
+          </div>
+          <div class="form-group">
+            <label class="form-label">Lãi năm (%)</label>
+            <input type="number" class="form-input" id="card-apr" min="0" max="100" step="0.5" value="30">
+          </div>
+          <div class="form-group">
+            <label class="form-label">Loại</label>
+            <select class="form-input" id="card-type">
+              <option value="CREDIT_CARD">Thẻ tín dụng</option>
+              <option value="INSTALLMENT">Trả góp</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label class="form-label">Ngày sao kê</label>
+            <input type="number" class="form-input" id="card-statement" min="1" max="31" placeholder="15">
+          </div>
+          <div class="form-group">
+            <label class="form-label">Ngày đến hạn</label>
+            <input type="number" class="form-input" id="card-due" min="1" max="31" placeholder="5">
+          </div>
+        </div>
+        <button class="btn-primary cr-btn" id="btn-save-card" onclick="saveCard()">Lưu</button>
+      </div>
     </div>
-
-    <div class="page-content">
-
-        <!-- INTRODUCTION -->
-        <div style="margin-bottom:20px;">
-            <h2 style="font-size:22px;font-weight:800;">
-                Đánh giá tín dụng
-            </h2>
-            <p style="font-size:13px;color:var(--text-muted);">
-                Phân tích khả năng tài chính dựa trên dòng tiền cá nhân.
-            </p>
-        </div>
-
-
-        <!-- 1. CREDIT SCORE -->
-        <div class="chart-card">
-
-            <div class="chart-card-title">
-                <i class="fa-solid fa-gauge-high"
-                   style="color:var(--accent);"></i>
-                Điểm tín dụng thay thế
-            </div>
-
-            <div style="text-align:center;padding:25px 10px;">
-
-                <div style="font-size:58px;font-weight:900;color:var(--accent);">
-                    {{ credit.score }}
-                </div>
-
-                <div style="font-size:17px;font-weight:700;margin-top:5px;">
-                    {{ credit.rating }}
-                </div>
-
-                <div style="font-size:12px;color:var(--text-muted);margin-top:8px;">
-                    Thang điểm từ 300 đến 850
-                </div>
-
-            </div>
-
-            <div class="budget-row">
-                <div class="budget-row-header">
-                    <span>Thu nhập hàng tháng</span>
-                    <strong>
-                        {{ "{:,.0f}".format(credit.income) }}đ
-                    </strong>
-                </div>
-            </div>
-
-            <div class="budget-row">
-                <div class="budget-row-header">
-                    <span>Chi tiêu trung bình</span>
-                    <strong>
-                        {{ "{:,.0f}".format(credit.expense) }}đ
-                    </strong>
-                </div>
-            </div>
-
-            <div class="budget-row">
-                <div class="budget-row-header">
-                    <span>Tỷ lệ tiết kiệm</span>
-                    <strong>{{ credit.savings_rate }}%</strong>
-                </div>
-            </div>
-
-        </div>
-
-
-        <!-- 2. SCORE EXPLANATION -->
-        <div class="chart-card">
-
-            <div class="chart-card-title">
-                <i class="fa-solid fa-magnifying-glass-chart"
-                   style="color:var(--accent);"></i>
-                Giải thích điểm tín dụng
-            </div>
-
-            {% for reason in credit.reasons %}
-
-            <div style="padding:12px 0;border-bottom:1px solid var(--border);">
-
-                <i class="fa-solid fa-circle-check"
-                   style="color:#10b981;margin-right:8px;"></i>
-
-                <span style="font-size:13px;">
-                    {{ reason }}
-                </span>
-
-            </div>
-
-            {% endfor %}
-
-            <p style="font-size:11px;color:var(--text-muted);margin-top:15px;">
-                Điểm tín dụng được tính bằng mô hình thử nghiệm
-                của FinLab, không phải điểm CIC chính thức.
-            </p>
-
-        </div>
-
-
-        <!-- 3. CREDIT CARD WARNING -->
-        <div class="chart-card">
-
-            <div class="chart-card-title">
-                <i class="fa-solid fa-triangle-exclamation"
-                   style="color:#ef4444;"></i>
-                Cảnh báo bẫy thẻ tín dụng
-            </div>
-
-            <div style="background:rgba(239,68,68,0.08);
-                        border-radius:12px;padding:15px;">
-
-                <h4 style="color:#ef4444;margin-bottom:10px;">
-                    Thanh toán tối thiểu không có nghĩa là hết nợ!
-                </h4>
-
-                <p style="font-size:13px;line-height:1.7;">
-                    Khi chỉ thanh toán số tiền tối thiểu,
-                    phần dư nợ còn lại có thể tiếp tục phát sinh lãi.
-                    Điều này khiến tổng chi phí vay tăng lên.
-                </p>
-
-                <div style="margin-top:12px;font-size:13px;font-weight:700;">
-                    <i class="fa-solid fa-lightbulb"
-                       style="color:#f59e0b;"></i>
-                    Khuyến nghị: Thanh toán toàn bộ dư nợ sao kê
-                    đúng hạn nếu có khả năng.
-                </div>
-
-            </div>
-
-        </div>
-
-
-        <!-- 4. WHAT-IF LOAN -->
-        <div class="chart-card">
-
-            <div class="chart-card-title">
-                <i class="fa-solid fa-laptop"
-                   style="color:var(--accent);"></i>
-                What-If: Vay Laptop AI
-            </div>
-
-            <p class="chart-card-sub">
-                Mô phỏng tác động của khoản vay 25 triệu đồng
-                đến khả năng tài chính cá nhân.
-            </p>
-
-            <div style="background:var(--accent-light);
-                        padding:18px;border-radius:14px;
-                        text-align:center;margin:15px 0;">
-
-                <div style="font-size:12px;color:var(--text-muted);">
-                    Số tiền vay dự kiến
-                </div>
-
-                <div style="font-size:30px;font-weight:900;color:var(--accent);">
-                    25.000.000đ
-                </div>
-
-                <div style="font-size:12px;">
-                    Laptop AI
-                </div>
-
-            </div>
-
-
-            <!-- SIMULATION FORM -->
-            <form method="GET" action="{{ url_for('credit') }}">
-
-                <label style="font-size:13px;font-weight:700;">
-                    Lãi suất năm (%)
-                </label>
-
-                <input
-                    type="number"
-                    name="rate"
-                    value="{{ annual_rate }}"
-                    min="0"
-                    step="0.1"
-                    required
-                    style="width:100%;padding:12px;
-                           border:1px solid var(--border);
-                           border-radius:10px;margin:8px 0 15px;
-                           background:var(--bg-card);
-                           color:var(--text-primary);"
-                >
-
-                <label style="font-size:13px;font-weight:700;">
-                    Thời hạn vay
-                </label>
-
-                <select
-                    name="months"
-                    style="width:100%;padding:12px;
-                           border:1px solid var(--border);
-                           border-radius:10px;margin:8px 0 15px;
-                           background:var(--bg-card);
-                           color:var(--text-primary);"
-                >
-
-                    {% for m in [6,12,18,24,36] %}
-
-                    <option value="{{ m }}"
-                        {% if months == m %}selected{% endif %}>
-                        {{ m }} tháng
-                    </option>
-
-                    {% endfor %}
-
-                </select>
-
-
-                <label style="font-size:13px;font-weight:700;">
-                    Nghĩa vụ nợ hiện tại/tháng (VNĐ)
-                </label>
-
-                <input
-                    type="number"
-                    name="existing_debt"
-                    value="{{ existing_debt }}"
-                    min="0"
-                    required
-                    style="width:100%;padding:12px;
-                           border:1px solid var(--border);
-                           border-radius:10px;margin:8px 0 18px;
-                           background:var(--bg-card);
-                           color:var(--text-primary);"
-                >
-
-                <button
-                    type="submit"
-                    style="width:100%;padding:14px;
-                           background:var(--accent);
-                           color:white;border:none;
-                           border-radius:12px;
-                           font-weight:800;cursor:pointer;"
-                >
-                    <i class="fa-solid fa-calculator"></i>
-                    Mô phỏng khoản vay
-                </button>
-
-            </form>
-
-        </div>
-
-
-        <!-- 5. LOAN RESULTS -->
-        <div class="chart-card">
-
-            <div class="chart-card-title">
-                <i class="fa-solid fa-chart-line"
-                   style="color:var(--accent);"></i>
-                Kết quả mô phỏng khoản vay
-            </div>
-
-            <div class="budget-row">
-                <div class="budget-row-header">
-                    <span>Tiền trả hàng tháng (EMI)</span>
-                    <strong style="color:var(--accent);">
-                        {{ "{:,.0f}".format(emi) }}đ
-                    </strong>
-                </div>
-            </div>
-
-            <div class="budget-row">
-                <div class="budget-row-header">
-                    <span>Tổng tiền phải trả</span>
-                    <strong>
-                        {{ "{:,.0f}".format(total_payment) }}đ
-                    </strong>
-                </div>
-            </div>
-
-            <div class="budget-row">
-                <div class="budget-row-header">
-                    <span>Tổng tiền lãi</span>
-                    <strong style="color:#ef4444;">
-                        {{ "{:,.0f}".format(total_interest) }}đ
-                    </strong>
-                </div>
-            </div>
-
-            <div style="height:1px;background:var(--border);
-                        margin:18px 0;"></div>
-
-            <h4 style="margin-bottom:15px;">
-                Debt-to-Income Ratio (DTI)
-            </h4>
-
-            <div class="budget-row">
-                <div class="budget-row-header">
-                    <span>DTI trước khi vay</span>
-                    <strong>{{ dti_before }}%</strong>
-                </div>
-            </div>
-
-            <div class="budget-row">
-                <div class="budget-row-header">
-                    <span>DTI sau khi vay</span>
-                    <strong style="color:#ef4444;">
-                        {{ dti_after }}%
-                    </strong>
-                </div>
-            </div>
-
-            <div style="margin-top:18px;padding:15px;
-                        background:var(--accent-light);
-                        border-radius:12px;">
-
-                <div style="font-size:12px;color:var(--text-muted);">
-                    Đánh giá khả năng trả nợ
-                </div>
-
-                <div style="font-weight:800;margin-top:5px;">
-                    {{ loan_status }}
-                </div>
-
-            </div>
-
-        </div>
-
-        <div style="text-align:center;padding:20px;
-                    color:var(--text-muted);font-size:11px;">
-            FINLAB AI — Alternative Credit Scoring
-        </div>
-
-    </div>
+  </div>
 </div>
 
+<style>
+  .cr-section { padding: 24px 20px; margin-bottom: 20px; }
+  .cr-title { font-size: 17px; font-weight: 800; margin: 0 0 6px; display: flex; align-items: center; gap: 8px; color: var(--text-primary); }
+  .cr-muted { font-size: 12px; color: var(--text-muted); }
+  .cr-hint { font-size: 11.5px; color: var(--text-muted); text-align: center; margin: 18px 0 6px; }
+  .cr-note { font-size: 12.5px; line-height: 1.6; color: var(--text-secondary); margin: 10px 0 2px; }
+  .cr-btn { width: 100%; margin-top: 18px; }
+  .cr-foot { text-align: center; padding: 6px 24px 16px; color: var(--text-muted); font-size: 11px; line-height: 1.5; }
+
+  /* Gauge */
+  .cr-gauge { position: relative; width: 176px; height: 176px; margin: 14px auto 14px; }
+  .cr-gauge-text { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; }
+  .cr-score { font-size: 46px; font-weight: 800; line-height: 1; }
+  .cr-grade { display: inline-block; color: #fff; font-weight: 800; font-size: 16px; border-radius: 99px; padding: 5px 18px; }
+  .cr-grade-label { font-size: 14px; font-weight: 700; margin-left: 10px; color: var(--text-primary); }
+  .cr-scale { margin: 16px 4px 0; }
+  .cr-scale-bar { position: relative; display: flex; height: 8px; border-radius: 99px; }
+  .cr-scale-bar > span:first-child { border-radius: 99px 0 0 99px; }
+  .cr-scale-bar > span:nth-child(5) { border-radius: 0 99px 99px 0; }
+  .cr-scale-dot { position: absolute; top: 50%; width: 16px; height: 16px; margin: -8px 0 0 -8px; background: #fff; border: 4px solid; border-radius: 50%; box-shadow: 0 1px 4px rgba(0,0,0,.25); }
+  .cr-scale-labels { display: flex; font-size: 10px; font-weight: 700; color: var(--text-muted); margin-top: 6px; }
+  .cr-scale-labels span:nth-child(1) { width: 32.7%; padding-left: 4px; }
+  .cr-scale-labels span:nth-child(2) { width: 18.2%; }
+  .cr-scale-labels span:nth-child(3) { width: 16.4%; }
+  .cr-scale-labels span:nth-child(4) { width: 14.5%; }
+  .cr-scale-labels span:nth-child(5) { width: 18.2%; text-align: right; padding-right: 4px; }
+
+  /* Tiêu chí */
+  .cr-cmp { border-top: 1px solid var(--border); padding: 16px 0; }
+  .cr-cmp:last-child { padding-bottom: 0; }
+  .cr-cmp summary, .cr-more summary { list-style: none; cursor: pointer; }
+  .cr-cmp summary::-webkit-details-marker, .cr-more summary::-webkit-details-marker { display: none; }
+  .cr-cmp-top { display: flex; align-items: baseline; gap: 8px; margin-bottom: 8px; }
+  .cr-cmp-name { flex: 1; font-size: 14px; font-weight: 700; color: var(--text-primary); }
+  .cr-cmp-pts { font-size: 16px; font-weight: 800; }
+  .cr-cmp-pts small { font-size: 11px; font-weight: 600; color: var(--text-muted); }
+  .cr-chev { font-size: 11px; color: var(--text-muted); transition: transform .2s; }
+  details[open] > summary .cr-chev { transform: rotate(180deg); }
+  .cr-bar { height: 8px; background: #F0EEEC; border-radius: 99px; overflow: hidden; }
+  .cr-bar span { display: block; height: 100%; border-radius: 99px; }
+
+  /* Thẻ */
+  .cr-empty { text-align: center; padding: 28px 0 8px; color: var(--text-muted); font-size: 14px; }
+  .cr-empty i { display: block; font-size: 34px; margin-bottom: 8px; opacity: .5; }
+  .cr-card { background: #FFFCFA; border: 1px solid var(--border); border-radius: 18px; padding: 18px; margin-top: 4px; }
+  .cr-card-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+  .cr-card-name { font-size: 15px; font-weight: 800; }
+  .cr-edit { width: 34px; height: 34px; border-radius: 50%; border: 1px solid var(--border); background: #fff; color: var(--accent); cursor: pointer; flex-shrink: 0; }
+  .cr-card-debt { font-size: 24px; font-weight: 800; margin: 14px 0 14px; }
+  .cr-card-debt small { font-size: 13px; font-weight: 600; color: var(--text-muted); }
+  .cr-meter { position: relative; height: 10px; background: #F0EEEC; border-radius: 99px; }
+  .cr-meter > span { display: block; height: 100%; border-radius: 99px; }
+  .cr-meter > i { position: absolute; top: -4px; width: 2px; height: 18px; background: #64748B; border-radius: 2px; }
+  .cr-pill { display: inline-block; margin-top: 12px; padding: 5px 12px; border-radius: 99px; font-size: 12px; font-weight: 700; }
+  .cr-compare { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-top: 18px; }
+  .cr-opt { border-radius: 16px; padding: 14px 12px; }
+  .cr-opt-bad { background: #FEF2F2; color: #B91C1C; }
+  .cr-opt-good { background: #F0FDF4; color: #15803D; }
+  .cr-opt-label { font-size: 11.5px; font-weight: 700; }
+  .cr-opt-big { font-size: 26px; font-weight: 800; margin: 6px 0 2px; line-height: 1.1; }
+  .cr-opt-big small { font-size: 12px; font-weight: 700; }
+  .cr-opt-sub { font-size: 11.5px; font-weight: 600; opacity: .85; }
+  .cr-more { margin-top: 14px; }
+  .cr-more summary { font-size: 12.5px; font-weight: 700; color: var(--text-muted); display: flex; align-items: center; gap: 6px; }
+
+  /* What-If */
+  .cr-label { font-size: 13px; font-weight: 700; margin: 20px 0 8px; color: var(--text-primary); }
+  .cr-amount { display: flex; align-items: baseline; gap: 6px; background: var(--bg-input); border-radius: 16px; padding: 12px 18px; }
+  .cr-amount input { flex: 1; min-width: 0; border: none; background: transparent; font-size: 28px; font-weight: 800; color: var(--text-primary); outline: none; font-family: inherit; }
+  .cr-amount span { font-size: 18px; font-weight: 700; color: var(--text-muted); }
+  .cr-range { width: 100%; margin: 18px 0 6px; accent-color: var(--accent); height: 28px; }
+  .cr-chips { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 8px; }
+  .cr-chips button { border: 1px solid var(--border); background: #fff; border-radius: 99px; padding: 8px 14px; font-size: 13px; font-weight: 800; color: var(--accent); cursor: pointer; }
+  .cr-chips button small { font-size: 11px; font-weight: 600; color: var(--text-muted); margin-left: 2px; }
+  .cr-terms { display: flex; gap: 10px; }
+  .term-chip { flex: 1; padding: 12px 0; border-radius: 14px; border: 1px solid var(--border); background: #fff; font-weight: 700; font-size: 14px; color: var(--text-secondary); cursor: pointer; }
+  .term-chip.active { background: var(--accent); color: #fff; border-color: var(--accent); }
+  .cr-rate-row { display: flex; align-items: center; justify-content: space-between; margin-top: 22px; }
+  .cr-rate { display: flex; align-items: center; gap: 8px; background: var(--bg-input); border-radius: 14px; padding: 8px 14px; }
+  .cr-rate input { width: 56px; border: none; background: transparent; font-size: 18px; font-weight: 800; text-align: right; outline: none; font-family: inherit; color: var(--text-primary); }
+  .cr-rate span { font-size: 13px; font-weight: 600; color: var(--text-muted); }
+
+  /* Kết quả */
+  .cr-result { margin-top: 22px; border-radius: 20px; padding: 20px 18px; border: 1px solid; }
+  .cr-verdict { font-size: 15px; font-weight: 800; display: flex; align-items: center; gap: 8px; }
+  .cr-emi { font-size: 34px; font-weight: 800; color: var(--text-primary); margin: 14px 0 2px; line-height: 1.1; }
+  .cr-emi small { font-size: 14px; font-weight: 600; color: var(--text-muted); }
+  .cr-dti-row { display: flex; justify-content: space-between; align-items: baseline; margin: 18px 0 8px; font-size: 13px; font-weight: 700; }
+  .cr-dti-row b { font-size: 17px; }
+  .cr-dti { position: relative; height: 10px; background: rgba(0,0,0,.08); border-radius: 99px; }
+  .cr-dti > span { display: block; height: 100%; border-radius: 99px; }
+  .cr-dti > i { position: absolute; top: -3px; width: 2px; height: 16px; background: #64748B; }
+  .cr-dti-marks { position: relative; height: 16px; font-size: 10px; color: var(--text-muted); font-weight: 700; margin-top: 6px; }
+  .cr-dti-marks span { position: absolute; transform: translateX(-50%); }
+  .cr-detail { margin-top: 14px; border-top: 1px solid rgba(0,0,0,.08); padding-top: 12px; }
+  .cr-detail summary { list-style: none; cursor: pointer; font-size: 12.5px; font-weight: 700; color: var(--text-muted); display: flex; align-items: center; gap: 6px; }
+  .cr-detail summary::-webkit-details-marker { display: none; }
+  .sim-row { display: flex; justify-content: space-between; gap: 12px; font-size: 13px; margin: 10px 0 0; }
+  .sim-row span { color: var(--text-secondary); }
+  .cr-issues { margin: 12px 0 0 16px; padding: 0; font-size: 12.5px; line-height: 1.6; }
+
+  /* Modal */
+  .cr-grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+</style>
+
+<script>
+  let selectedMonths = 12;
+  const amountEl = document.getElementById('sim-amount');
+  const rangeEl = document.getElementById('sim-range');
+  const digits = s => (s || '').replace(/\D/g, '');
+  const fmt = n => Math.round(n).toLocaleString('vi-VN') + 'đ';
+  const dec = n => String(n).replace('.', ',');
+  const toast = (msg, type) => (window.showToast ? window.showToast(msg, type) : alert(msg));
+
+  // ---------- Ô số tiền + thanh trượt + nút gợi ý ----------
+  function setAmount(v) {
+    amountEl.value = v.toLocaleString('vi-VN');
+    rangeEl.value = Math.min(v, 200000000);
+  }
+  amountEl.addEventListener('input', () => {
+    const v = parseInt(digits(amountEl.value) || '0', 10);
+    amountEl.value = v ? v.toLocaleString('vi-VN') : '';
+    rangeEl.value = Math.min(v, 200000000);
+  });
+  rangeEl.addEventListener('input', () => setAmount(parseInt(rangeEl.value, 10)));
+  document.querySelectorAll('#term-group .term-chip').forEach(btn => {
+    btn.addEventListener('click', () => {
+      document.querySelectorAll('#term-group .term-chip').forEach(b => b.classList.remove('active'));
+      btn.classList.add('active');
+      selectedMonths = parseInt(btn.dataset.m, 10);
+    });
+  });
+
+  // ---------- Mô phỏng What-If ----------
+  async function runSimulation() {
+    const box = document.getElementById('sim-result');
+    const btn = document.getElementById('btn-simulate');
+    btn.disabled = true;
+    try {
+      const res = await fetch('/api/credit/simulate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          principal: digits(amountEl.value),
+          months: selectedMonths,
+          rate: document.getElementById('sim-rate').value
+        })
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) { toast(data.message || 'Không mô phỏng được.', 'error'); return; }
+      const r = data.result;
+      const theme = {
+        safe:    { bg: '#F0FDF4', border: '#BBF7D0', fg: '#15803D', icon: 'circle-check' },
+        warning: { bg: '#FFFBEB', border: '#FDE68A', fg: '#B45309', icon: 'triangle-exclamation' },
+        danger:  { bg: '#FEF2F2', border: '#FECACA', fg: '#B91C1C', icon: 'circle-xmark' }
+      }[r.level];
+      const pos = v => Math.min(v / 60, 1) * 100;   // thanh DTI vẽ từ 0 đến 60%
+      const issues = (r.issues || []).map(t => `<li>${t}</li>`).join('');
+      box.innerHTML = `
+        <div class="cr-result" style="background:${theme.bg};border-color:${theme.border};">
+          <div class="cr-verdict" style="color:${theme.fg};"><i class="fa-solid fa-${theme.icon}"></i> ${r.verdict}</div>
+          <div class="cr-emi">${fmt(r.emi)} <small>/ tháng</small></div>
+
+          <div class="cr-dti-row"><span>DTI</span><b style="color:${theme.fg};">${dec(r.dti_before)}% → ${dec(r.dti_after)}%</b></div>
+          <div class="cr-dti">
+            <span style="width:${pos(r.dti_after)}%;background:${theme.fg};"></span>
+            <i style="left:${pos(35)}%;"></i><i style="left:${pos(45)}%;"></i>
+          </div>
+          <div class="cr-dti-marks"><span style="left:${pos(35)}%;">35%</span><span style="left:${pos(45)}%;">45%</span></div>
+
+          <details class="cr-detail" ${r.level !== 'safe' ? 'open' : ''}>
+            <summary>Chi tiết <i class="fa-solid fa-chevron-down cr-chev"></i></summary>
+            <div class="sim-row"><span>Tổng lãi phải trả</span><b>${fmt(r.total_interest)}</b></div>
+            <div class="sim-row"><span>Tiền dư sau trả góp</span><b>${fmt(r.budget.free_after_loan)}</b></div>
+            <div class="sim-row"><span>Mục tiêu tiết kiệm</span><b>${fmt(r.budget.savings_target)}</b></div>
+            <div class="sim-row"><span>Trả tối đa để DTI &lt; 35%</span><b>${fmt(r.max_safe_emi)}</b></div>
+            ${issues ? `<ul class="cr-issues" style="color:${theme.fg};">${issues}</ul>` : ''}
+            <p class="cr-note" style="color:${theme.fg};">${r.advice}</p>
+          </details>
+        </div>`;
+      box.style.display = 'block';
+      box.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    } catch (e) {
+      toast('Lỗi kết nối, vui lòng thử lại.', 'error');
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  // ---------- Modal thẻ ----------
+  function openCardModal(card) {
+    const c = card || {};
+    document.getElementById('card-modal-title').textContent = c.id ? 'Cập nhật thẻ' : 'Thêm thẻ';
+    document.getElementById('card-id').value = c.id || '';
+    document.getElementById('card-name').value = c.name || '';
+    document.getElementById('card-type').value = c.type || 'CREDIT_CARD';
+    document.getElementById('card-limit').value = c.limit || '';
+    document.getElementById('card-debt').value = (c.debt !== undefined) ? c.debt : '';
+    document.getElementById('card-apr').value = (c.apr !== undefined) ? c.apr : 30;
+    document.getElementById('card-statement').value = c.statement_day || '';
+    document.getElementById('card-due').value = c.due_day || '';
+    document.getElementById('modal-card').classList.add('open');
+  }
+  function closeCardModal() { document.getElementById('modal-card').classList.remove('open'); }
+
+  async function saveCard() {
+    const btn = document.getElementById('btn-save-card');
+    btn.disabled = true;
+    try {
+      const res = await fetch('/api/credit/cards', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: document.getElementById('card-id').value,
+          name: document.getElementById('card-name').value,
+          type: document.getElementById('card-type').value,
+          limit: document.getElementById('card-limit').value,
+          debt: document.getElementById('card-debt').value,
+          apr: document.getElementById('card-apr').value,
+          statement_day: document.getElementById('card-statement').value,
+          due_day: document.getElementById('card-due').value
+        })
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) { toast(data.message || 'Không lưu được thẻ.', 'error'); return; }
+      const diff = data.score_after - data.score_before;
+      const trend = diff === 0 ? 'giữ nguyên' : (diff > 0 ? `tăng ${diff}` : `giảm ${-diff}`);
+      toast(`Đã lưu. Điểm ${data.score_before} → ${data.score_after} (${trend}).`, 'success');
+      setTimeout(() => location.reload(), 1200);
+    } catch (e) {
+      toast('Lỗi kết nối, vui lòng thử lại.', 'error');
+    } finally {
+      btn.disabled = false;
+    }
+  }
+</script>
 {% endblock %}
