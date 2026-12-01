@@ -2,6 +2,7 @@ import os
 import sys
 import json
 import unittest
+import uuid
 from unittest.mock import patch
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -9,9 +10,18 @@ if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
 from modules.ai_categorizer import categorize_transaction, process_all_transactions
+from modules.auth import get_user_by_id, sanitize_user
 from modules.health_scoring import compute_financial_health
 from modules.chatbot_ai import generate_chatbot_response, mask_pii
 from app import app
+
+
+def _login_demo_session(client):
+    """Thiết lập phiên đăng nhập demo cho kiểm thử mà không viết cứng mật khẩu trong mã nguồn."""
+    demo_user = sanitize_user(get_user_by_id("usr_001"))
+    with client.session_transaction() as sess:
+        sess["user"] = demo_user
+    return demo_user
 
 class TestFinLabFixes(unittest.TestCase):
 
@@ -106,7 +116,7 @@ class TestFinLabFixes(unittest.TestCase):
 
     def test_07_http_routes_and_sorting(self):
         client = app.test_client()
-        client.post("/login", data={"username": "nguyen_van_a", "password": "password123"}, follow_redirects=True)
+        _login_demo_session(client)
 
         # Check dashboard
         dash = client.get("/dashboard")
@@ -256,7 +266,7 @@ class TestFinLabFixes(unittest.TestCase):
         # 2. Test Dashboard & Drawer render đúng widget OCR + Chatbot quick chips
         app.config["TESTING"] = True
         with app.test_client() as client:
-            client.post("/login", data={"username": "nguyen_van_a", "password": "password123"}, follow_redirects=True)
+            _login_demo_session(client)
             dash = client.get("/dashboard")
             self.assertEqual(dash.status_code, 200)
             html = dash.data.decode("utf-8")
@@ -282,17 +292,20 @@ class TestFinLabFixes(unittest.TestCase):
         self.assertEqual(_json_load('["read_balance","read_transactions"]', []), ["read_balance", "read_transactions"])
         self.assertEqual(_json_load("", ["default"]), ["default"])
 
-        # 2. Password hash (PBKDF2/scrypt) & verify
-        pw_hash, salt_bytes = _password_fields("FinLab@2026")
-        self.assertNotIn("FinLab@2026", pw_hash)
+        # 2. Password hash (PBKDF2/scrypt) & verify (dùng chuỗi sinh ngẫu nhiên lúc chạy)
+        sample_secret = f"sample-{uuid.uuid4().hex}"
+        other_secret = f"other-{uuid.uuid4().hex}"
+        pw_hash, salt_bytes = _password_fields(sample_secret)
+        self.assertNotIn(sample_secret, pw_hash)
         self.assertTrue(len(salt_bytes) > 0)
-        self.assertTrue(check_password_hash(pw_hash, "FinLab@2026"))
-        self.assertFalse(check_password_hash(pw_hash, "wrong_pass"))
+        self.assertTrue(check_password_hash(pw_hash, sample_secret))
+        self.assertFalse(check_password_hash(pw_hash, other_secret))
 
         # 3. Fernet AES token & account number encryption + HMAC fingerprint
-        enc_tok = encrypt_access_token("ob_access_token_demo_999")
-        self.assertNotEqual(enc_tok, "ob_access_token_demo_999")
-        self.assertEqual(decrypt_access_token(enc_tok), "ob_access_token_demo_999")
+        sample_tok = f"tok-{uuid.uuid4().hex}"
+        enc_tok = encrypt_access_token(sample_tok)
+        self.assertNotEqual(enc_tok, sample_tok)
+        self.assertEqual(decrypt_access_token(enc_tok), sample_tok)
 
         enc_acc = encrypt_account_number("1028475938")
         self.assertNotEqual(enc_acc, "1028475938")
@@ -318,7 +331,7 @@ class TestFinLabFixes(unittest.TestCase):
 
         app.config["TESTING"] = True
         with app.test_client() as client:
-            client.post("/login", data={"username": "nguyen_van_a", "password": "password123"}, follow_redirects=True)
+            _login_demo_session(client)
             res = client.get("/credit")
             self.assertEqual(res.status_code, 200)
             html = res.data.decode("utf-8")
@@ -351,7 +364,7 @@ class TestFinLabFixes(unittest.TestCase):
 
         try:
             with app.test_client() as client:
-                client.post("/login", data={"username": "nguyen_van_a", "password": "password123"}, follow_redirects=True)
+                _login_demo_session(client)
 
                 # 1. Chưa có quyền initiate_payment -> chặn 403
                 r_denied = client.post("/api/pis/create", json={"method": "auto_save", "wallet_id": wallet_id, "goal_id": goal_id})
@@ -409,7 +422,7 @@ class TestFinLabFixes(unittest.TestCase):
 
         app.config["TESTING"] = True
         with app.test_client() as client:
-            client.post("/login", data={"username": "nguyen_van_a", "password": "password123"}, follow_redirects=True)
+            _login_demo_session(client)
             txns_res = client.get("/api/transactions")
             self.assertEqual(txns_res.status_code, 200)
             payload = txns_res.get_json()
@@ -423,7 +436,7 @@ class TestFinLabFixes(unittest.TestCase):
         """QA-02: Kiểm chứng Dashboard không lặp nút & đồng bộ đủ OCR, Credit AI, Chatbot"""
         app.config["TESTING"] = True
         with app.test_client() as client:
-            client.post("/login", data={"username": "nguyen_van_a", "password": "password123"}, follow_redirects=True)
+            _login_demo_session(client)
             dash = client.get("/dashboard")
             self.assertEqual(dash.status_code, 200)
             html = dash.data.decode("utf-8")
