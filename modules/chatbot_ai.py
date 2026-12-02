@@ -19,7 +19,11 @@ def _rule_based_response(user_message, health_data):
     Trả lời các câu hỏi về tài chính cá nhân dựa trên đúng dữ liệu dòng tiền,
     kết quả kiểm toán rò rỉ, tỷ lệ tùy chọn, dự báo dòng tiền và mục tiêu tài chính của người dùng.
     """
-    msg = user_message.strip().lower()
+    msg = str(user_message or "").strip().lower()
+    msg_ascii = _strip_accents(msg)
+
+    def _has_any(keywords):
+        return any((k in msg) or (k in msg_ascii) for k in keywords)
     
     # Lấy thông tin cơ bản
     income = max(float(health_data.get("income", 18000000) or 18000000), 1)
@@ -29,7 +33,7 @@ def _rule_based_response(user_message, health_data):
     bench_savings = target_ratio.get("savings", 20)
     
     # 0. Câu hỏi về Tổng chi tiêu / Tiêu bao nhiêu / Đã tiêu
-    if any(k in msg for k in ["tiêu bao nhiêu", "tổng chi", "chi tiêu tháng", "đã tiêu", "tổng chi tiêu"]):
+    if _has_any(["tiêu bao nhiêu", "tieu bao nhieu", "tổng chi", "tong chi", "chi tiêu tháng", "chi tieu thang", "đã tiêu", "da tieu"]):
         tot_exp = health_data.get("total_expense", 0)
         needs_amt = health_data.get("needs", {}).get("amount", 0)
         needs_pct = health_data.get("needs", {}).get("percentage", 0)
@@ -95,14 +99,19 @@ def _rule_based_response(user_message, health_data):
             if has_scope("read_balance"): scopes_txt.append("Xem số dư")
             if has_scope("read_transactions"): scopes_txt.append("Xem giao dịch")
             if has_scope("analyze_ai"): scopes_txt.append("Phân tích AI")
-            res += f"• 🟢 **{c.get('bank_name')}** (STK: {c.get('account_no')}): **Đang hoạt động**\n  ↳ Quyền cấp: {', '.join(scopes_txt)}\n  ↳ Hết hạn: {c.get('expires_at')}\n"
+            if has_scope("initiate_payment"): scopes_txt.append("Khởi tạo thanh toán PIS")
+            stk_show = c.get("account_no_masked") or c.get("account_no") or "Đang cập nhật"
+            res += f"• 🟢 **{c.get('bank_name')}** (STK: {stk_show}): **Đang hoạt động**\n  ↳ Quyền cấp: {', '.join(scopes_txt) or 'Không có'}\n  ↳ Hết hạn: {c.get('expires_at')}\n"
         for c in revoked_c:
             res += f"• 🔴 **{c.get('bank_name')}**: **Đã thu hồi quyền (Revoked)**\n"
         res += "\n💡 Bạn có thể bật/tắt từng quyền hoặc cấp lại quyền bất kỳ lúc nào trong **Hồ sơ & Quyền dữ liệu**!"
         return res
 
-    # 0d. Câu hỏi về Hóa đơn AI OCR vừa quét (TECH-12)
-    elif any(k in msg for k in ["hóa đơn", "hoa don", "ocr", "vừa quét", "quét bill", "bill", "biên lai"]):
+    # 0d. Câu hỏi về Hóa đơn AI OCR vừa quét (tránh cướp câu hỏi về apple.com/bill hoặc subscription)
+    elif _has_any(["ocr", "vừa quét", "vua quet", "quét bill", "quet bill", "biên lai", "bien lai"]) or (
+        _has_any(["hóa đơn", "hoa don", "bill"])
+        and not _has_any(["apple.com/bill", "netflix", "spotify", "icloud", "subscription", "ngầm", "định kỳ", "tiền điện", "tiền nước"])
+    ):
         receipt = health_data.get("last_ocr_receipt")
         if isinstance(receipt, dict) and (receipt.get("total_amount", 0) > 0 or receipt.get("items")):
             merchant = receipt.get("merchant") or "Cửa hàng không rõ"
@@ -239,7 +248,12 @@ def _rule_based_response(user_message, health_data):
     # 5. Câu hỏi về Ăn uống / Cà phê
     elif any(re.search(r'\b' + re.escape(w) + r'\b', msg) for w in ["ăn", "uống", "ăn uống", "cà phê", "cafe", "nhà hàng", "quán ăn", "trà sữa", "cơm trưa"]):
         cat_breakdown = health_data.get("category_breakdown", {})
-        dining_amt = cat_breakdown.get("Ăn uống & Cà phê ngoài", 0)
+        dining_amt = cat_breakdown.get("Ăn uống & Cà phê ngoài")
+        if dining_amt is None:
+            dining_amt = sum(
+                v for k, v in cat_breakdown.items()
+                if any(kw in _strip_accents(k).lower() for kw in ("an uong", "ca phe"))
+            )
         pct = round((dining_amt / income) * 100, 1)
         return (
             f"Tháng này bạn đã chi **{dining_amt:,.0f} VNĐ** cho Ăn uống & Cà phê ngoài, chiếm **{pct}%** tổng thu nhập! "
@@ -248,11 +262,11 @@ def _rule_based_response(user_message, health_data):
         )
         
     # 6. Câu hỏi về Gói đăng ký ngầm / Rò rỉ định kỳ / Netflix / Spotify
-    elif any(k in msg for k in ["ngầm", "rò rỉ", "định kỳ", "subscription", "netflix", "spotify", "icloud"]):
+    elif _has_any(["ngầm", "ngam", "rò rỉ", "ro ri", "định kỳ", "dinh ky", "subscription", "netflix", "spotify", "icloud", "apple.com/bill"]):
         sub_data = health_data.get("subscription_leaks", {})
         items = sub_data.get("items") or sub_data.get("list") or []
         total = sub_data.get("total_amount", 0)
-        item_names = ", ".join([f"{it['merchant'][:45]} ({it['amount']:,.0f}đ)" for it in items])
+        item_names = ", ".join([f"{str(it.get('merchant') or 'Dịch vụ')[:45]} ({float(it.get('amount') or 0):,.0f}đ)" for it in items])
         return (
             f"🔍 Hệ thống phát hiện **{len(items)} dịch vụ gia hạn tự động ngầm** hàng tháng của bạn với tổng số tiền **{total:,.0f} VNĐ/tháng**:\n"
             f"- Chi tiết: {item_names or 'Không có'}.\n"
@@ -260,7 +274,7 @@ def _rule_based_response(user_message, health_data):
         )
         
     # 7. Câu hỏi về Mua sắm đêm / Chi tiêu bốc đồng / Shopee / TikTok
-    elif any(k in msg for k in ["đêm", "khuya", "bốc đồng", "shopee", "tiktok", "chốt đơn"]):
+    elif _has_any(["đêm", "khuya", "bốc đồng", "boc dong", "shopee", "tiktok", "chốt đơn", "chot don"]):
         impulse_data = health_data.get("impulse_night_spending", {})
         total = impulse_data.get("total_amount", 0)
         cnt = impulse_data.get("count", 0)
@@ -268,9 +282,59 @@ def _rule_based_response(user_message, health_data):
             f"🌙 Hệ thống ghi nhận **{cnt} đơn hàng mua sắm/ăn vặt sau 22h00 đêm**, tổng cộng **{total:,.0f} VNĐ**.\n"
             f"Đây là thói quen 'chi tiêu cảm xúc' khiến ngân sách thâm hụt nhanh nhất. Áp dụng ngay quy tắc **'chờ 24 giờ trước khi thanh toán giỏ hàng đêm'** để cắt giảm ít nhất **{total:,.0f} VNĐ** lãng phí!"
         )
-        
-    # 8. Câu hỏi về Điểm sức khỏe tài chính & Tự chia tỷ lệ theo thu nhập
-    elif any(k in msg for k in ["sức khỏe", "điểm", "score", "tình hình", "thế nào", "đánh giá", "tỷ lệ", "chia ngân sách", "gợi ý chia", "thu nhập"]):
+
+    # 8. Câu hỏi về Bảo mật / Quyền riêng tư / Nghị định 13 (xếp trước nhánh chung 'thế nào')
+    elif _has_any(["bảo mật", "bao mat", "nghị định 13", "nghi dinh 13", "quyền riêng tư", "quyen rieng tu", "consent", "thông tư 64", "thong tu 64"]):
+        return (
+            f"🛡️ **Cam kết Bảo mật & Tuân thủ Pháp lý của FinLab:**\n\n"
+            f"• Tuân thủ nghiêm ngặt **Nghị định 13/2023/NĐ-CP** về Bảo vệ dữ liệu cá nhân.\n"
+            f"• Tuân thủ **Thông tư 64/2024/TT-NHNN** về Tiêu chuẩn Kỹ thuật Open API ngành Ngân hàng.\n"
+            f"• Bạn có toàn quyền bật/tắt từng phạm vi truy cập (`Xem số dư`, `Xem giao dịch`, `Phân tích AI`) hoặc **Thu hồi quyền (Revoke Consent)** bất kỳ lúc nào trong Trung tâm Quản trị Quyền!"
+        )
+
+    # 9. Câu hỏi về Tiết kiệm / Cách tiết kiệm / Bù đắp (xếp trước nhánh chung 'thế nào')
+    elif _has_any(["tiết kiệm", "tiet kiem", "để dành", "de danh", "làm sao", "lam sao", "lời khuyên", "loi khuyen", "kế hoạch", "ke hoach"]):
+        target = income * (bench_savings / 100.0)
+        gap = max(0, float(health_data.get("savings_gap", 0) or 0))
+        sub_total = float(health_data.get("subscription_leaks", {}).get("total_amount", 0) or 0)
+        night_total = float(health_data.get("impulse_night_spending", {}).get("total_amount", 0) or 0)
+        round_total = float(health_data.get("round_up", {}).get("monthly_round_up_total", 0) or 0)
+        if gap <= 0:
+            return (
+                f"🎉 Tuyệt vời! Bạn đã đạt (hoặc vượt) mục tiêu tiết kiệm {bench_savings}% thu nhập "
+                f"(**{target:,.0f} VNĐ/tháng**). Hãy tiếp tục duy trì kỷ luật tích sản và gom thêm **{round_total:,.0f}đ** từ Heo đất làm tròn!"
+            )
+        sub_cut = min(gap, min(sub_total, 550000) if sub_total >= 550000 else sub_total)
+        night_cap = 2000000 if night_total >= 2000000 else night_total
+        night_cut = min(night_cap, max(0, gap - sub_cut))
+        rem_cut = max(0, gap - sub_cut - night_cut)
+        return (
+            f"Để đạt đúng tỷ lệ tiết kiệm mục tiêu {bench_savings}% thu nhập (**{target:,.0f} VNĐ/tháng**), bạn cần bù đắp khoản thiếu hụt **{gap:,.0f} VNĐ** bằng phác đồ sau:\n"
+            f"1. Rà soát & hủy các gói dịch vụ số ít dùng (trong tổng {sub_total:,.0f}đ): tiết kiệm **+{sub_cut:,.0f} VNĐ**.\n"
+            f"2. Cắt giảm mua sắm bốc đồng sau 22h (trong tổng {night_total:,.0f}đ): tiết kiệm **+{night_cut:,.0f} VNĐ**.\n"
+            f"3. Kết chuyển từ số dư khả dụng & Heo đất làm tròn ({round_total:,.0f}đ tiền lẻ): bổ sung **+{rem_cut:,.0f} VNĐ**.\n"
+            f"👉 Tổng bù đắp tối ưu: **{gap:,.0f} VNĐ** ➔ Đạt chuẩn {bench_savings}% tiết kiệm ngay tháng này!"
+        )
+
+    # 10. Câu hỏi về Ngân hàng / Open Banking
+    elif _has_any(["ngân hàng", "ngan hang", "liên kết", "lien ket", "open banking", "ais"]):
+        consents = health_data.get("consents", [])
+        active_consents = [c for c in consents if c.get("status") == "ACTIVE"]
+        if active_consents:
+            bank_names = ", ".join([f"**{c.get('bank_name', 'Ngân hàng')}**" for c in active_consents])
+            return (
+                f"🏦 Bạn hiện đang liên kết thành công với: {bank_names}.\n\n"
+                f"• FinLab tự động đồng bộ dữ liệu giao dịch theo chuẩn Open API (Thông tư 64/2024/TT-NHNN) với thời hạn 90 ngày.\n"
+                f"• Bạn có toàn quyền quản lý từng phạm vi hoặc **Thu hồi quyền (Revoke Consent)** bất kỳ lúc nào tại mục **'Quyền Dữ liệu Open Banking'** trong trang Cá nhân!"
+            )
+        else:
+            return (
+                f"🏦 Bạn hiện chưa có ngân hàng nào kết nối ở trạng thái hoạt động.\n"
+                f"Hãy vào mục **Ví & Tài khoản** hoặc **Cá nhân** để liên kết tài khoản ngân hàng an toàn theo Nghị định 13/2023/NĐ-CP!"
+            )
+
+    # 11. Câu hỏi về Điểm sức khỏe tài chính & Tự chia tỷ lệ theo thu nhập
+    elif _has_any(["sức khỏe", "suc khoe", "điểm", "diem", "score", "tình hình", "tinh hinh", "đánh giá", "danh gia", "tỷ lệ", "ty le", "chia ngân sách", "chia ngan sach", "gợi ý chia", "thu nhập", "thu nhap", "thế nào"]):
         score = health_data.get("health_score", 62)
         status = health_data.get("health_status", "Cảnh báo")
         needs_p = health_data.get("needs", {}).get("percentage", 0)
@@ -295,51 +359,6 @@ def _rule_based_response(user_message, health_data):
             f"• **Tiết kiệm**: Thực tế **{savings_p}%** / mục tiêu bạn chia **{bench_savings}%** ({savings_amt:,.0f}đ)\n"
             f"{sugg_line}\n"
             f"Bạn có thể tự chia lại tỷ lệ & thu nhập bất kỳ lúc nào tại mục **'Tự chia ngân sách'** trên menu hoặc trang Ngân sách!"
-        )
-        
-    # 9. Câu hỏi về Tiết kiệm / Cách tiết kiệm / Bù đắp
-    elif any(k in msg for k in ["tiết kiệm", "để dành", "làm sao", "lời khuyên", "kế hoạch"]):
-        target = income * (bench_savings / 100.0)
-        gap = health_data.get("savings_gap", 2700000)
-        sub_total = health_data.get("subscription_leaks", {}).get("total_amount", 609000)
-        night_total = health_data.get("impulse_night_spending", {}).get("total_amount", 2270000)
-        round_total = health_data.get("round_up", {}).get("monthly_round_up_total", 31000)
-        sub_cut = min(sub_total, 550000) if sub_total >= 550000 else sub_total
-        night_cap = 2000000 if night_total >= 2000000 else night_total
-        night_cut = min(night_cap, max(0, gap - sub_cut))
-        rem_cut = max(0, gap - sub_cut - night_cut)
-        return (
-            f"Để đạt đúng tỷ lệ tiết kiệm mục tiêu {bench_savings}% thu nhập (**{target:,.0f} VNĐ/tháng**), bạn cần bù đắp khoản thiếu hụt **{gap:,.0f} VNĐ** bằng phác đồ sau:\n"
-            f"1. Rà soát & hủy các gói dịch vụ số ít dùng (trong tổng {sub_total:,.0f}đ): tiết kiệm **+{sub_cut:,.0f} VNĐ**.\n"
-            f"2. Cắt giảm mua sắm bốc đồng sau 22h (trong tổng {night_total:,.0f}đ): tiết kiệm **+{night_cut:,.0f} VNĐ**.\n"
-            f"3. Kết chuyển từ số dư khả dụng & Heo đất làm tròn ({round_total:,.0f}đ tiền lẻ): bổ sung **+{rem_cut:,.0f} VNĐ**.\n"
-            f"👉 Tổng bù đắp tối ưu: **{gap:,.0f} VNĐ** ➔ Đạt chuẩn {bench_savings}% tiết kiệm ngay tháng này!"
-        )
-
-    # 10. Câu hỏi về Ngân hàng liên kết / Open Banking
-    elif any(k in msg for k in ["ngân hàng", "liên kết", "open banking", "ví liên kết", "ais"]):
-        consents = health_data.get("consents", [])
-        active_consents = [c for c in consents if c.get("status") == "ACTIVE"]
-        if active_consents:
-            bank_names = ", ".join([f"**{c.get('bank_name', 'Ngân hàng')}**" for c in active_consents])
-            return (
-                f"🏦 Bạn hiện đang liên kết thành công với: {bank_names}.\n\n"
-                f"• FinLab tự động đồng bộ dữ liệu giao dịch theo chuẩn Open API (Thông tư 64/2024/TT-NHNN) với thời hạn 90 ngày.\n"
-                f"• Bạn có toàn quyền quản lý từng phạm vi hoặc **Thu hồi quyền (Revoke Consent)** bất kỳ lúc nào tại mục **'Quyền Dữ liệu Open Banking'** trong trang Cá nhân!"
-            )
-        else:
-            return (
-                f"🏦 Bạn hiện chưa có ngân hàng nào kết nối ở trạng thái hoạt động.\n"
-                f"Hãy vào mục **Ví & Tài khoản** hoặc **Cá nhân** để liên kết tài khoản ngân hàng an toàn theo Nghị định 13/2023/NĐ-CP!"
-            )
-
-    # 11. Câu hỏi về Bảo mật / Quyền riêng tư / Nghị định 13
-    elif any(k in msg for k in ["bảo mật", "nghị định 13", "an toàn", "quyền", "consent"]):
-        return (
-            f"🛡️ **Cam kết Bảo mật & Tuân thủ Pháp lý của FinLab:**\n\n"
-            f"• Tuân thủ nghiêm ngặt **Nghị định 13/2023/NĐ-CP** về Bảo vệ dữ liệu cá nhân.\n"
-            f"• Tuân thủ **Thông tư 64/2024/TT-NHNN** về Tiêu chuẩn Kỹ thuật Open API ngành Ngân hàng.\n"
-            f"• Bạn có toàn quyền bật/tắt từng phạm vi truy cập (`Xem số dư`, `Xem giao dịch`, `Phân tích AI`) hoặc **Thu hồi quyền (Revoke Consent)** bất kỳ lúc nào trong Trung tâm Quản trị Quyền!"
         )
         
     # 11. Mặc định / Lời chào
@@ -396,7 +415,7 @@ def mask_pii(text, user_profile=None, consents=None):
                 _sub(re.escape(no_acc), "[KHACH_HANG]", "Họ tên", flags=re.IGNORECASE)
 
         username = str(user_profile.get("username") or "").strip()
-        if len(username) >= 5 and username.lower() not in ("admin", "guest", "khach"):
+        if len(username) >= 4 and username.lower() not in ("admin", "user", "guest", "khach"):
             _sub(r"\b" + re.escape(username) + r"\b", "[KHACH_HANG]", "Tên đăng nhập", flags=re.IGNORECASE)
 
         email = str(user_profile.get("email") or "").strip()
@@ -418,6 +437,7 @@ def mask_pii(text, user_profile=None, consents=None):
     _sub(r"[\w\.-]+@[\w\.-]+\.\w+", "[EMAIL_AN_DANH]", "Email")
     _sub(r"(?<!\d)(?:\d{4}[-\s]?){3}\d{4}(?!\d)", "[SO_THE_AN_DANH]", "Số thẻ")
     _sub(r"(?<!\d)\d{12}(?!\d)", "[CCCD_AN_DANH]", "CCCD")
+    _sub(r"(?i)\b(cmnd|cccd|cmt)\s*[:#-]?\s*(\d{9})\b", r"\1 [CCCD_AN_DANH]", "CCCD")
     _sub(
         r"(?<!\d)(?:\+?84|0)(?:3|5|7|8|9)(?:[\s\.-]?\d){8}(?!\d)",
         "[SDT_AN_DANH]",

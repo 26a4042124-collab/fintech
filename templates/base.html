@@ -164,7 +164,6 @@
               <div class="drawer-group-title">HỆ THỐNG</div>
               <a href="{{ url_for('notifications') }}" class="drawer-nav-item {% if active_page == 'notifications' %}active{% endif %}" onclick="toggleInAppDrawer()">
                 <i class="fa-solid fa-bell"></i> <span>Thông báo</span>
-                <span class="drawer-badge-count">3</span>
               </a>
               <a href="{{ url_for('profile') }}" class="drawer-nav-item {% if active_page == 'profile' %}active{% endif %}" onclick="toggleInAppDrawer()">
                 <i class="fa-solid fa-user-gear"></i> <span>Hồ sơ &amp; Quyền dữ liệu</span>
@@ -180,6 +179,7 @@
             </nav>
           </aside>
 
+          {% if session.user %}
           <!-- Floating In-App Chatbot Button (Accessible on any page inside phone frame) -->
           <button class="in-app-chatbot-fab" id="chatbot-global-fab" onclick="toggleInAppChat()" title="Trợ lý AI FinLab">
             <i class="fa-solid fa-robot"></i>
@@ -405,6 +405,7 @@
               </div>
             </div>
           </div><!-- /modal-simulate-txn -->
+          {% endif %}
 
           {% if session.user %}
           {% set _u_income = (session.user.monthly_income | default(18000000, true) | int) %}
@@ -517,6 +518,7 @@
         </div>
       </div>
 
+      {% if session.user %}
       <!-- Desktop Studio Right Widget: Demo Webhook & AI Phân loại (Placed outside in the black area on the right) -->
       <aside class="desktop-demo-panel" id="desktop-demo-panel">
         <div class="ddp-card">
@@ -584,6 +586,7 @@
         <i class="fa-solid fa-bolt"></i>
         <span>Demo Webhook &amp; AI</span>
       </button>
+      {% endif %}
 
     </div>
   </div>
@@ -661,7 +664,17 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ message: msg })
       })
-      .then(r => r.json())
+      .then(async r => {
+        const ct = (r.headers.get('content-type') || '').toLowerCase();
+        if (r.status === 401 || !ct.includes('application/json')) {
+          throw new Error('AUTH_REQUIRED');
+        }
+        const data = await r.json();
+        if (!r.ok) {
+          throw new Error(data.reply || data.message || 'SERVER_ERROR');
+        }
+        return data;
+      })
       .then(data => {
         let badgeHtml = '';
         if (data.meta) {
@@ -679,8 +692,11 @@
         loadDiv.innerHTML = formatAiMarkdown(data.reply || 'Xin lỗi, tôi chưa nhận diện được yêu cầu này!') + badgeHtml;
         box.scrollTop = box.scrollHeight;
       })
-      .catch(() => {
-        loadDiv.innerHTML = '<span style="color:var(--danger);"><i class="fa-solid fa-triangle-exclamation"></i> Lỗi kết nối máy chủ AI. Vui lòng thử lại sau!</span>';
+      .catch((err) => {
+        const errMsg = err && err.message === 'AUTH_REQUIRED'
+          ? 'Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại!'
+          : 'Lỗi kết nối máy chủ AI. Vui lòng thử lại sau!';
+        loadDiv.innerHTML = `<span style="color:var(--danger);"><i class="fa-solid fa-triangle-exclamation"></i> ${escapeHtmlMain(errMsg)}</span>`;
         box.scrollTop = box.scrollHeight;
       });
     }

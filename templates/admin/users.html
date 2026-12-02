@@ -88,23 +88,33 @@
                     <td style="text-align: right;">
                         <div style="display: inline-flex; gap: 0.4rem;">
                             <!-- Xem chi tiết an toàn -->
-                            <button class="btn-admin btn-admin-secondary" style="padding: 0.35rem 0.65rem; font-size: 0.75rem;" onclick="viewUserDetails('{{ u.id }}', '{{ u.full_name }}', '{{ u.email }}', '{{ u.username }}', '{{ u.role }}', '{{ u.status }}', '{{ u.created_at }}', '{{ u.connected_banks|join(', ') }}')">
+                            <button class="btn-admin btn-admin-secondary" style="padding: 0.35rem 0.65rem; font-size: 0.75rem;"
+                                data-id="{{ u.id }}" data-fullname="{{ u.full_name }}" data-email="{{ u.email }}"
+                                data-username="{{ u.username }}" data-role="{{ u.role }}" data-status="{{ u.status }}"
+                                data-created="{{ u.created_at or '' }}" data-banks="{{ u.connected_banks|join(', ') }}"
+                                onclick="viewUserDetails(this.dataset.id, this.dataset.fullname, this.dataset.email, this.dataset.username, this.dataset.role, this.dataset.status, this.dataset.created, this.dataset.banks)">
                                 <i class="fa-solid fa-eye"></i> Chi tiết
                             </button>
 
                             <!-- Khóa / Mở khóa -->
-                            <button class="btn-admin {{ 'btn-admin-primary' if u.status == 'locked' else 'btn-admin-secondary' }}" style="padding: 0.35rem 0.65rem; font-size: 0.75rem; color: {{ '#34d399' if u.status == 'locked' else '#f87171' }};" onclick="confirmToggleStatus('{{ u.id }}', '{{ u.full_name }}', '{{ u.status }}')">
+                            <button class="btn-admin {{ 'btn-admin-primary' if u.status == 'locked' else 'btn-admin-secondary' }}" style="padding: 0.35rem 0.65rem; font-size: 0.75rem; color: {{ '#34d399' if u.status == 'locked' else '#f87171' }};"
+                                data-id="{{ u.id }}" data-fullname="{{ u.full_name }}" data-status="{{ u.status }}"
+                                onclick="confirmToggleStatus(this.dataset.id, this.dataset.fullname, this.dataset.status)">
                                 <i class="fa-solid {{ 'fa-lock-open' if u.status == 'locked' else 'fa-lock' }}"></i>
                                 {{ 'Mở khóa' if u.status == 'locked' else 'Khóa' }}
                             </button>
 
                             <!-- Phân quyền Role -->
-                            <button class="btn-admin btn-admin-secondary" style="padding: 0.35rem 0.65rem; font-size: 0.75rem;" onclick="confirmChangeRole('{{ u.id }}', '{{ u.full_name }}', '{{ u.role }}')">
+                            <button class="btn-admin btn-admin-secondary" style="padding: 0.35rem 0.65rem; font-size: 0.75rem;"
+                                data-id="{{ u.id }}" data-fullname="{{ u.full_name }}" data-role="{{ u.role }}"
+                                onclick="confirmChangeRole(this.dataset.id, this.dataset.fullname, this.dataset.role)">
                                 <i class="fa-solid fa-arrows-rotate"></i> Phân quyền
                             </button>
 
                             <!-- Đặt lại mật khẩu -->
-                            <button class="btn-admin btn-admin-secondary" style="padding: 0.35rem 0.65rem; font-size: 0.75rem;" onclick="confirmResetPassword('{{ u.id }}', '{{ u.username }}')">
+                            <button class="btn-admin btn-admin-secondary" style="padding: 0.35rem 0.65rem; font-size: 0.75rem;"
+                                data-id="{{ u.id }}" data-username="{{ u.username }}"
+                                onclick="confirmResetPassword(this.dataset.id, this.dataset.username)">
                                 <i class="fa-solid fa-key"></i> Đặt lại MK
                             </button>
                         </div>
@@ -315,7 +325,7 @@
     window.confirmToggleStatus = function(userId, fullname, currentStatus) {
         document.getElementById('action-user-id').value = userId;
         const newStatus = currentStatus === 'active' ? 'Khóa (Locked)' : 'Mở khóa (Active)';
-        document.getElementById('status-modal-prompt').innerHTML = `Bạn có chắc muốn thực hiện hành động <strong>${newStatus}</strong> đối với tài khoản <strong>${fullname}</strong>?`;
+        document.getElementById('status-modal-prompt').innerHTML = `Bạn có chắc muốn thực hiện hành động <strong>${escapeAdminHtml(newStatus)}</strong> đối với tài khoản <strong>${escapeAdminHtml(fullname)}</strong>?`;
         openAdminModal('modal-confirm-status');
     };
 
@@ -340,7 +350,7 @@
     // Change Role
     window.confirmChangeRole = function(userId, fullname, currentRole) {
         document.getElementById('role-user-id').value = userId;
-        document.getElementById('role-modal-prompt').innerHTML = `Phân quyền vai trò mới cho tài khoản: <strong>${fullname}</strong>`;
+        document.getElementById('role-modal-prompt').innerHTML = `Phân quyền vai trò mới cho tài khoản: <strong>${escapeAdminHtml(fullname)}</strong>`;
         if (currentRole === 'admin') {
             document.getElementById('role-opt-admin').checked = true;
         } else {

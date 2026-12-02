@@ -1047,7 +1047,33 @@ function filterWallets(cat, btn) {
    TRANSFER API: POST /api/wallets/transfer được sync lên server (Fix #2)
    ========================================================================= */
 
-const WALLETS_KEY = 'finlab_wallets_v1';
+const WALLETS_KEY = 'finlab_wallets_v1_' + {{ (user.id if user else 'guest') | tojson }};
+
+function normalizeUiWalletType(rawType, uiType) {
+  const candidate = String(uiType || rawType || 'other').toLowerCase().trim();
+  if (candidate === 'e_wallet' || candidate === 'ewallet') return 'ewallet';
+  if (['bank', 'cash', 'savings', 'investment', 'other'].includes(candidate)) return candidate;
+  return 'other';
+}
+
+function normalizeWalletObj(w) {
+  if (!w || typeof w !== 'object') return w;
+  const normType = normalizeUiWalletType(w.type || w.wallet_type, w.ui_type);
+  const connStatus = String(w.connectionStatus || w.connection_status || '').toUpperCase();
+  const mgmtMode = w.managementMode || (connStatus === 'CONNECTED' ? 'connect' : 'manual');
+  const balHidden = Boolean(w.balanceHidden || w.balance_hidden);
+  return {
+    ...w,
+    name: w.name || w.wallet_name || 'Ví không tên',
+    type: normType,
+    provider: w.provider || w.provider_name || '',
+    bankId: w.bankId || w.bank_id || w.provider_code || '',
+    currentBalance: balHidden ? null : (parseFloat(w.currentBalance ?? w.current_balance ?? 0) || 0),
+    balanceHidden: balHidden,
+    managementMode: mgmtMode,
+    connectionStatus: connStatus || 'NONE',
+  };
+}
 
 /* ------ Cấu hình loại ví ------ */
 const WALLET_TYPE_CONFIG = {
@@ -1140,8 +1166,8 @@ function renderWallets() {
 
   if (!list) return;
 
-  /* Tổng số dư */
-  const totalBalance = wallets.reduce((sum, w) => sum + (parseFloat(w.currentBalance) || 0), 0);
+  /* Tổng số dư (bỏ qua ví đang ẩn số dư theo Nghị định 13) */
+  const totalBalance = wallets.reduce((sum, w) => sum + (w.balanceHidden ? 0 : (parseFloat(w.currentBalance) || 0)), 0);
   if (totalEl)    totalEl.textContent    = formatVND(totalBalance);
   if (countBadge) countBadge.textContent = wallets.length;
   if (countLabel) countLabel.textContent = wallets.length + ' tài khoản';
@@ -1157,14 +1183,20 @@ function renderWallets() {
   if (emptyState) emptyState.style.display = 'none';
 
   /* Render cards — Fix #9: dùng data-id thay vì encode ID vào onclick string */
-  list.innerHTML = wallets.map((w, idx) => {
+  list.innerHTML = wallets.map((rawW, idx) => {
+    const w        = normalizeWalletObj(rawW);
     const cfg      = WALLET_TYPE_CONFIG[w.type] || WALLET_TYPE_CONFIG.other;
     const gradient = w.color || getWalletGradient(w.type, idx);
     const brand    = w.provider ? w.provider.toUpperCase() : (BRAND_DISPLAY[w.type] || 'VÍ KHÁC');
     const typeLbl  = WALLET_TYPE_CONFIG[w.type]?.label || 'Ví khác';
     const statusDot = w.managementMode === 'connect'
       ? '<i class="fa-solid fa-circle" style="font-size:7px;color:#4ADE80;"></i> Đã kết nối'
-      : '<i class="fa-solid fa-circle" style="font-size:7px;color:#FCD34D;"></i> Thủ công';
+      : (w.connectionStatus === 'DISCONNECTED'
+          ? '<i class="fa-solid fa-circle" style="font-size:7px;color:#F87171;"></i> Đã thu hồi quyền'
+          : '<i class="fa-solid fa-circle" style="font-size:7px;color:#FCD34D;"></i> Thủ công');
+    const balanceDisplay = w.balanceHidden
+      ? '<span style="letter-spacing:2px;font-size:16px;">••••••</span> <span style="font-size:11px;font-weight:600;opacity:0.85;">(Đã ẩn theo NĐ 13)</span>'
+      : `${formatVND(w.currentBalance)} <span style="font-size:13px;font-weight:600;">đ</span>`;
     return `
       <div class="bank-card-item" data-cat="${walletCategory(w.type)}" style="background:${gradient}; color:#FFFFFF;">
         <div class="bci-header">
@@ -1174,7 +1206,7 @@ function renderWallets() {
         <div style="font-size:10px;opacity:0.6;margin-top:-6px;">${escapeHtml(typeLbl)}</div>
         <div class="bci-balance">
           <small>Số dư hiện có</small>
-          <strong>${formatVND(w.currentBalance)} <span style="font-size:13px;font-weight:600;">đ</span></strong>
+          <strong>${balanceDisplay}</strong>
         </div>
         <div class="bci-footer">
           <span style="font-size:13px;font-weight:700;max-width:60%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(w.name)}</span>
@@ -1284,7 +1316,7 @@ function parseBalanceInput(inputId) {
   return parseInt(raw, 10);
 }
 
-function saveWallet() {
+async function saveWallet() {
   const name     = document.getElementById('new-wallet-name').value.trim();
   const provider = document.getElementById('new-wallet-provider').value.trim();
   const balanceRaw = parseBalanceInput('new-wallet-balance');
@@ -1312,33 +1344,33 @@ function saveWallet() {
     initialBalance: balance,
     currentBalance: balance,
     managementMode: currentMgmtMode,
-    connectionStatus: 'none',
+    connectionStatus: 'NONE',
     note,
     createdAt: new Date().toISOString(),
     updatedAt: new Date().toISOString(),
   };
 
-  const wallets = loadWallets();
-  wallets.push(wallet);
-  saveWallets(wallets);
-
-  /* Fix #1: truyền cùng ID client lên server để không bị split */
-  syncWalletToServer(wallet);
-
-  closeAddWalletModal();
-  renderWallets();
-  if (window.showToast) window.showToast(`Đã thêm ví "${name}" thành công!`, 'success');
-}
-
-/* Fix #1: server giờ nhận và dùng client ID */
-async function syncWalletToServer(wallet) {
   try {
-    await fetch('/api/wallets', {
+    const res = await fetch('/api/wallets', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(wallet),
     });
-  } catch (e) { /* bỏ qua — localStorage là nguồn chính */ }
+    const data = await res.json();
+    if (!res.ok || !data.success) {
+      showError('add-wallet-error', data.message || 'Không thể tạo ví mới!');
+      return;
+    }
+    const saved = data.wallet ? normalizeWalletObj(data.wallet) : wallet;
+    const wallets = loadWallets();
+    wallets.push(saved);
+    saveWallets(wallets);
+    closeAddWalletModal();
+    renderWallets();
+    if (window.showToast) window.showToast(`Đã thêm ví "${name}" thành công!`, 'success');
+  } catch (e) {
+    showError('add-wallet-error', 'Lỗi kết nối máy chủ khi tạo ví!');
+  }
 }
 
 /* =========================================================================
@@ -1408,7 +1440,7 @@ function updateEditProviderOther(selectEl) {
   otherInput.style.display = (selectEl.value === '__other__') ? 'block' : 'none';
 }
 
-function updateWallet() {
+async function updateWallet() {
   const id      = document.getElementById('edit-wallet-id').value;
   const name    = document.getElementById('edit-wallet-name').value.trim();
   const note    = document.getElementById('edit-wallet-note').value.trim();
@@ -1444,24 +1476,32 @@ function updateWallet() {
     return;
   }
 
-  wallets[idx].name           = name;
-  wallets[idx].type           = editCurrentType;   /* Fix #4 */
-  wallets[idx].provider       = provider;          /* Fix #5 */
-  wallets[idx].currentBalance = balance;
-  wallets[idx].note           = note;
-  wallets[idx].updatedAt      = new Date().toISOString();
-  saveWallets(wallets);
+  try {
+    const res = await fetch(`/api/wallets/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name, type: editCurrentType, provider, currentBalance: balance, note }),
+    });
+    const data = await res.json();
+    if (!res.ok || !data.success) {
+      showError('edit-wallet-error', data.message || 'Không thể cập nhật ví!');
+      return;
+    }
 
-  /* Sync server */
-  fetch(`/api/wallets/${id}`, {
-    method: 'PUT',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ name, type: editCurrentType, provider, currentBalance: balance, note }),
-  }).catch(() => {});
+    wallets[idx].name           = name;
+    wallets[idx].type           = editCurrentType;
+    wallets[idx].provider       = provider;
+    wallets[idx].currentBalance = balance;
+    wallets[idx].note           = note;
+    wallets[idx].updatedAt      = new Date().toISOString();
+    saveWallets(wallets);
 
-  closeEditWalletModal();
-  renderWallets();
-  if (window.showToast) window.showToast(`Đã cập nhật ví "${name}"!`, 'success');
+    closeEditWalletModal();
+    renderWallets();
+    if (window.showToast) window.showToast(`Đã cập nhật ví "${name}"!`, 'success');
+  } catch (e) {
+    showError('edit-wallet-error', 'Lỗi kết nối máy chủ khi cập nhật ví!');
+  }
 }
 
 /* =========================================================================
@@ -1494,16 +1534,24 @@ function confirmDeleteWallet(walletId, walletName) {
   document.body.appendChild(overlay);
 }
 
-function doDeleteWallet(walletId) {
+async function doDeleteWallet(walletId) {
   const wallets  = loadWallets();
   const w        = wallets.find(x => x.id === walletId);
   const walletName = w ? w.name : '';
-  saveWallets(wallets.filter(x => x.id !== walletId));
 
-  fetch(`/api/wallets/${walletId}`, { method: 'DELETE' }).catch(() => {});
-
-  renderWallets();
-  if (window.showToast) window.showToast(`Đã xóa ví "${walletName}"!`, 'info');
+  try {
+    const res = await fetch(`/api/wallets/${encodeURIComponent(walletId)}`, { method: 'DELETE' });
+    const data = await res.json();
+    if (!res.ok || !data.success) {
+      if (window.showToast) window.showToast(data.message || 'Không thể xóa ví!', 'error');
+      return;
+    }
+    saveWallets(wallets.filter(x => x.id !== walletId));
+    renderWallets();
+    if (window.showToast) window.showToast(`Đã xóa ví "${walletName}"!`, 'info');
+  } catch (e) {
+    if (window.showToast) window.showToast('Lỗi kết nối máy chủ khi xóa ví!', 'error');
+  }
 }
 
 /* =========================================================================
@@ -1557,30 +1605,39 @@ async function executeTransfer() {
   const to   = wallets.find(w => w.id === toId);
   if (!from || !to) { showError('transfer-error', 'Không tìm thấy ví! Vui lòng tải lại trang.'); return; }
 
-  if ((parseFloat(from.currentBalance) || 0) < amount) {
+  if (!from.balanceHidden && (parseFloat(from.currentBalance) || 0) < amount) {
     showError('transfer-error', `Số dư ví "${from.name}" không đủ (hiện có ${formatVND(from.currentBalance)}đ)!`);
     return;
   }
 
-  /* Cập nhật localStorage ngay lập tức */
-  from.currentBalance = (parseFloat(from.currentBalance) || 0) - amount;
-  to.currentBalance   = (parseFloat(to.currentBalance)   || 0) + amount;
-  from.updatedAt = to.updatedAt = new Date().toISOString();
-  saveWallets(wallets);
-
-  /* Fix #2: sync transfer lên server */
+  /* Gọi server ACID trước khi cập nhật localStorage */
   try {
-    await fetch('/api/wallets/transfer', {
+    const res = await fetch('/api/wallets/transfer', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ fromId, toId, amount }),
     });
-  } catch (e) { /* localStorage đã update rồi, bỏ qua lỗi server */ }
+    const data = await res.json();
+    if (!res.ok || !data.success) {
+      showError('transfer-error', data.message || 'Không thể thực hiện chuyển tiền!');
+      return;
+    }
+    if (!from.balanceHidden) {
+      from.currentBalance = data.fromBalance !== undefined ? data.fromBalance : ((parseFloat(from.currentBalance) || 0) - amount);
+    }
+    if (!to.balanceHidden) {
+      to.currentBalance = data.toBalance !== undefined ? data.toBalance : ((parseFloat(to.currentBalance) || 0) + amount);
+    }
+    from.updatedAt = to.updatedAt = new Date().toISOString();
+    saveWallets(wallets);
 
-  closeTransferModal();
-  renderWallets();
-  if (window.showToast) {
-    window.showToast(`Đã chuyển ${formatVND(amount)}đ từ "${from.name}" → "${to.name}"!`, 'success');
+    closeTransferModal();
+    renderWallets();
+    if (window.showToast) {
+      window.showToast(`Đã chuyển ${formatVND(amount)}đ từ "${from.name}" → "${to.name}"!`, 'success');
+    }
+  } catch (e) {
+    showError('transfer-error', 'Lỗi kết nối máy chủ khi chuyển tiền!');
   }
 }
 
@@ -1656,14 +1713,19 @@ function renderObProviders() {
     initObProviders();
   }
   
+  const getProviderCat = p => {
+    const c = String(p.category || p.type || 'bank').toLowerCase();
+    return (c === 'ewallet' || c === 'e_wallet') ? 'ewallet' : 'bank';
+  };
+
   const filtered = obProviders.filter(p => {
     if (obFilterCat === 'all') return true;
-    return p.category === obFilterCat;
+    return getProviderCat(p) === obFilterCat;
   });
 
   const allCount = obProviders.length;
-  const bankCount = obProviders.filter(p => p.category === 'bank').length;
-  const ewalletCount = obProviders.filter(p => p.category === 'ewallet').length;
+  const bankCount = obProviders.filter(p => getProviderCat(p) === 'bank').length;
+  const ewalletCount = obProviders.filter(p => getProviderCat(p) === 'ewallet').length;
   
   const setEl = (id, val) => { const el = document.getElementById(id); if (el) el.textContent = val; };
   setEl('ob-p-all', allCount);
@@ -1678,15 +1740,16 @@ function renderObProviders() {
   container.innerHTML = filtered.map(p => {
     const isSelected = selectedObProvider && selectedObProvider.id === p.id;
     const isConnected = p.connected || p.status === 'CONNECTED';
+    const cat = getProviderCat(p);
     return `
-      <div class="ob-provider-card ${isSelected ? 'selected' : ''}" onclick="selectObProvider('${escapeHtml(p.id)}')">
+      <div class="ob-provider-card ${isSelected ? 'selected' : ''}" data-provider-id="${escapeHtml(p.id)}" onclick="selectObProvider(this.dataset.providerId)">
         <div class="ob-provider-card-top">
           <div class="ob-provider-icon" style="background:${p.color || '#3B82F6'};">
             <i class="fa-solid ${p.icon || 'fa-building-columns'}"></i>
           </div>
           <div>
             <div class="ob-provider-name">${escapeHtml(p.name)}</div>
-            <div class="ob-provider-cat">${escapeHtml(p.category_label || (p.category === 'bank' ? 'Ngân hàng' : 'Ví điện tử'))}</div>
+            <div class="ob-provider-cat">${escapeHtml(p.category_label || (cat === 'bank' ? 'Ngân hàng' : 'Ví điện tử'))}</div>
           </div>
         </div>
         <div style="display:flex;justify-content:space-between;align-items:center;margin-top:2px;">
@@ -1966,40 +2029,12 @@ function syncServerWalletsWithLocal() {
     const sWalletsEl = document.getElementById('server-wallets-data');
     if (!sWalletsEl) return;
     const serverWallets = JSON.parse(sWalletsEl.textContent || '[]');
-    if (!Array.isArray(serverWallets) || !serverWallets.length) return;
+    if (!Array.isArray(serverWallets)) return;
 
-    // Lấy dữ liệu local
-    const localWallets = loadWallets();
-
-    // Map chuẩn hóa theo ngân hàng
-    const getBankKey = w => {
-      const prov = (w.provider || '').toLowerCase().trim();
-      const bId = (w.bank_id || w.bankId || '').toLowerCase().trim();
-      const nm = (w.name || '').toLowerCase().trim();
-      if (prov.includes('vietcom') || bId === 'vcb' || nm.includes('vietcom')) return 'VCB';
-      if (prov.includes('techcom') || bId === 'tcb' || nm.includes('techcom')) return 'TCB';
-      if (prov.includes('mb') || bId === 'mbb' || nm.includes('mb')) return 'MBB';
-      if (prov.includes('vietin') || bId === 'ctg' || nm.includes('vietin')) return 'CTG';
-      if (prov.includes('momo') || bId === 'momo' || nm.includes('momo')) return 'MOMO';
-      return (w.id || prov || nm);
-    };
-
-    // Tạo bản đồ các ví server chuẩn (Single Source of Truth)
-    const serverBankMap = new Map();
-    serverWallets.forEach(sw => {
-      serverBankMap.set(getBankKey(sw), sw);
-    });
-
-    // Giữ lại các ví thủ công không trùng lặp
-    const manualWallets = localWallets.filter(lw => {
-      if (lw.managementMode === 'connect') return false; // Dọn sạch các bản sao connect cũ trong localStorage
-      return !serverBankMap.has(getBankKey(lw));
-    });
-
-    // Hợp nhất: Server là nguồn chuẩn tuyệt đối
-    const unified = [...serverWallets, ...manualWallets];
-    saveWallets(unified);
-    return unified;
+    // Chuẩn hóa 100% danh sách ví từ SQLite (Single Source of Truth theo từng user)
+    const normalized = serverWallets.map(normalizeWalletObj);
+    saveWallets(normalized);
+    return normalized;
   } catch(e) {
     console.warn('Lỗi đồng bộ ví từ server:', e);
   }

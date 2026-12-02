@@ -1,5 +1,6 @@
 import json
 import os
+import secrets
 import time
 import base64
 import hashlib
@@ -7,7 +8,7 @@ import hmac
 from datetime import datetime, timedelta
 from cryptography.fernet import Fernet
 
-from modules.database import SessionLocal, Transaction, Wallet
+from modules.database import Category, SessionLocal, Transaction, Wallet
 
 DATA_FILE = os.path.join(os.path.dirname(__file__), '..', 'data', 'mock_transactions.json')
 
@@ -193,6 +194,21 @@ def account_number_hmac(provider_code, account_number):
     canonical = f"{str(provider_code).strip().upper()}:{str(account_number).strip()}"
     return hmac.new(secret.encode("utf-8"), canonical.encode("utf-8"), hashlib.sha256).hexdigest()
 
+def _is_consent_active(consent):
+    """Kiểm tra consent còn hiệu lực (status == ACTIVE và chưa quá hạn expires_at)."""
+    if not consent or consent.get("status") != "ACTIVE":
+        return False
+    exp = str(consent.get("expires_at") or consent.get("valid_until") or "").strip()
+    if exp:
+        try:
+            exp_dt = datetime.fromisoformat(exp[:10]).date()
+            if exp_dt < datetime.now().date():
+                return False
+        except Exception:
+            pass
+    return True
+
+
 def get_available_banks(user_consents=None):
     """
     Trả về danh sách các ngân hàng & ví điện tử,
@@ -202,13 +218,18 @@ def get_available_banks(user_consents=None):
     if user_consents:
         for c in user_consents:
             bank_id = (c.get("bank_id") or "").upper()
-            consents_map[bank_id] = c
+            if not bank_id:
+                continue
+            # Ưu tiên giữ consent đang ACTIVE nếu cùng bank có cả REVOKED cũ
+            if bank_id not in consents_map or _is_consent_active(c):
+                consents_map[bank_id] = c
 
     result = []
     for p in AVAILABLE_PROVIDERS:
         item = dict(p)
+        item["category"] = "bank" if p.get("type") == "bank" else "ewallet"
         c = consents_map.get(item["id"].upper())
-        if c and c.get("status") == "ACTIVE":
+        if c and _is_consent_active(c):
             item["status"] = "CONNECTED"
             item["connected"] = True
             item["consent_id"] = c.get("consent_id")
@@ -255,18 +276,19 @@ def fetch_open_banking_transactions(bank_filter=None, user_consents=None, user_i
         }
         with SessionLocal() as db:
             rows = (
-                db.query(Transaction, Wallet)
+                db.query(Transaction, Wallet, Category)
                 .join(Wallet, Transaction.wallet_id == Wallet.id)
+                .outerjoin(Category, Transaction.category_id == Category.id)
                 .filter(Wallet.user_id == user_id)
                 .order_by(Transaction.timestamp.desc())
                 .all()
             )
             transactions = []
-            for txn, wallet in rows:
+            for txn, wallet, cat in rows:
                 consent = consent_by_id.get(str(wallet.consent_id)) if wallet.consent_id else None
                 if txn.source == "OPEN_BANKING":
                     if user_consents is not None:
-                        if not consent or consent.get("status") != "ACTIVE":
+                        if not _is_consent_active(consent):
                             continue
                         scopes = consent.get("scopes", [])
                         has_tx_scope = (
@@ -292,12 +314,16 @@ def fetch_open_banking_transactions(bank_filter=None, user_consents=None, user_i
                     "timestamp": txn.timestamp,
                     "bank": bank_name,
                     "bank_id": bank_code,
+                    "wallet_id": wallet.id,
                     "account_number": wallet.account_no_masked or "",
                     "type": txn.type,
                     "amount": txn.amount,
                     "description": txn.description or "",
                     "reference_code": txn.reference_code,
                     "source": txn.source,
+                    "category": cat.category_name if cat else None,
+                    "category_id": txn.category_id,
+                    "saved_bucket": cat.bucket if cat else None,
                 })
 
     # Kiểm tra Consent nếu danh sách ủy quyền được truyền vào
@@ -336,7 +362,11 @@ def fetch_open_banking_transactions(bank_filter=None, user_consents=None, user_i
         ]
         
     if bank_filter and bank_filter != 'ALL':
-        transactions = [t for t in transactions if bank_filter.lower() in t.get('bank', '').lower()]
+        bf = bank_filter.lower()
+        transactions = [
+            t for t in transactions
+            if bf in t.get('bank', '').lower() or bf == str(t.get('bank_id', '')).lower()
+        ]
         
     return transactions
 
@@ -389,32 +419,40 @@ def simulate_bank_connection(bank_id, account_no=None, custom_balance=None, scop
         if enabled
     ]
 
-    consent_id = f"CONSENT_{provider['id']}_{int(time.time())}"
+    nonce = secrets.token_hex(3)
+    consent_id = f"CONSENT_{provider['id']}_{int(time.time())}_{nonce}"
 
     consent_obj = {
         "consent_id": consent_id,
         "bank_id": provider["id"],
+        "provider_code": provider["id"],
         "bank_name": provider["name"],
+        "provider_name": provider["name"],
         "account_no": selected_account,
+        "account_no_masked": f"****{selected_account[-4:] if len(selected_account) >= 4 else selected_account}",
         "status": "ACTIVE",
         "granted_at": now.strftime("%Y-%m-%d"),
         "expires_at": expiry.strftime("%Y-%m-%d"),
-        "scopes": default_scopes,
+        "scopes": granted_scopes,
         "compliance": "Nghị định 13/2023/NĐ-CP & Thông tư 64/2024/TT-NHNN",
         "standard": provider["api_standard"]
     }
 
-    # Tạo đối tượng ví liên kết tương ứng
+    # Tạo đối tượng ví liên kết tương ứng (đủ bank_id & provider_code để không xóa ví khác)
     wallet_obj = {
-        "id": f"W_OB_{provider['id']}_{int(time.time())}",
+        "id": f"W_OB_{provider['id']}_{int(time.time())}_{nonce}",
         "name": f"{provider['name']} · {selected_account[-4:] if len(selected_account) >= 4 else selected_account}",
-        "type": provider["type"],
+        "type": "BANK" if provider["type"] == "bank" else "E_WALLET",
+        "ui_type": provider["type"],
+        "bank_id": provider["id"],
+        "provider_code": provider["id"],
         "provider": provider["name"],
+        "account_number": selected_account,
         "account_no": f"•••• {selected_account[-4:] if len(selected_account) >= 4 else selected_account}",
         "initialBalance": balance,
         "currentBalance": balance,
         "managementMode": "connect",
-        "connectionStatus": "connected",
+        "connectionStatus": "CONNECTED",
         "consentId": consent_id,
         "note": f"Liên kết Open Banking ({provider['api_standard']})",
         "color": provider.get("gradient", provider.get("color")),
@@ -433,12 +471,14 @@ def simulate_bank_connection(bank_id, account_no=None, custom_balance=None, scop
 
 
 # Auto Save
-def calculate_auto_save(monthly_income):
-    """Tính số tiền tiết kiệm bằng 20% thu nhập tháng."""
-    if monthly_income <= 0:
+def calculate_auto_save(monthly_income, ratio=0.2):
+    """Tính số tiền tiết kiệm theo tỷ lệ thu nhập tháng (mặc định 20%)."""
+    if monthly_income is None or monthly_income <= 0:
         raise ValueError("Thu nhập không hợp lệ")
-
-    return int(monthly_income * 0.2)
+    r = float(ratio) if ratio is not None and float(ratio) > 0 else 0.2
+    if r > 1:
+        r = r / 100.0
+    return int(round(monthly_income * r))
 
 def calculate_round_up(amount, step=10000):
     """Tính số tiền tiết kiệm từ phần tiền làm tròn."""    

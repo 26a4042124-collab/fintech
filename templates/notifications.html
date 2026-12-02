@@ -29,6 +29,7 @@
       <button class="filter-pill" onclick="filterNotif('alert', this)">Cảnh báo</button>
       <button class="filter-pill" onclick="filterNotif('reminder', this)">Nhắc nhở</button>
       <button class="filter-pill" onclick="filterNotif('inflow', this)">Biến động số dư</button>
+      <button class="filter-pill" onclick="filterNotif('goal', this)">Mục tiêu &amp; Round-up</button>
     </div>
 
     <!-- Notification List -->
@@ -150,7 +151,9 @@ function markAllAsRead() {
     const dot = el.querySelector('.notif-dot');
     if (dot) dot.remove();
   });
-  alert('Đã đánh dấu tất cả thông báo là đã đọc!');
+  if (window.showToast) {
+    window.showToast('Đã đánh dấu tất cả thông báo là đã đọc!', 'success');
+  }
 }
 </script>
 {% endblock %}

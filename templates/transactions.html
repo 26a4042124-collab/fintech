@@ -47,6 +47,7 @@
       <button class="filter-pill" data-bank="Vietcombank">Vietcombank</button>
       <button class="filter-pill" data-bank="Techcombank">Techcombank</button>
       <button class="filter-pill" data-bank="MB Bank">MB Bank</button>
+      <button class="filter-pill" data-bank="OTHER">Tiền mặt / Khác</button>
     </div>
 
     <!-- Transaction list -->
@@ -67,9 +68,13 @@
         <div class="txn-info">
           <div class="txn-name">{{ t.description[:36] }}{% if t.description|length > 36 %}...{% endif %}</div>
           <div class="txn-meta">
-            {% if 'Vietcom' in t.bank %}<span class="txn-bank-tag tag-vcb">VCB</span>
-            {% elif 'Techcom' in t.bank %}<span class="txn-bank-tag tag-tcb">TCB</span>
-            {% else %}<span class="txn-bank-tag tag-mbb">MB</span>{% endif %}
+            {% set b_low = (t.bank or '')|lower %}
+            {% if 'vietcom' in b_low or 'vcb' in b_low %}<span class="txn-bank-tag tag-vcb">VCB</span>
+            {% elif 'techcom' in b_low or 'tcb' in b_low %}<span class="txn-bank-tag tag-tcb">TCB</span>
+            {% elif 'mb' in b_low %}<span class="txn-bank-tag tag-mbb">MB</span>
+            {% elif 'momo' in b_low %}<span class="txn-bank-tag" style="background:rgba(165,0,100,0.12);color:#A50064;">MoMo</span>
+            {% elif 'tiền mặt' in b_low or 'cash' in b_low %}<span class="txn-bank-tag" style="background:rgba(100,116,139,0.14);color:#475569;">Tiền mặt</span>
+            {% else %}<span class="txn-bank-tag" style="background:rgba(59,130,246,0.12);color:#2563EB;">{{ (t.bank or 'Khác')[:8] }}</span>{% endif %}
             <span>{{ t.timestamp[:10] }}</span>
             {% if t.is_subscription %}<span class="badge badge-sub"><i class="fa-solid fa-repeat"></i> Sub</span>{% endif %}
             {% if t.is_night_spending %}<span class="badge badge-night"><i class="fa-solid fa-moon"></i> Đêm</span>{% endif %}
@@ -114,9 +119,20 @@ function filterTxns() {
   let visible = 0;
   const q = searchInput.value.trim().toLowerCase();
   txnItems.forEach(item => {
-    const bank = item.dataset.bank || '';
+    const bank = (item.dataset.bank || '').toLowerCase();
     const text = item.textContent.toLowerCase();
-    const bankMatch = activeBank === 'ALL' || bank === activeBank;
+    let bankMatch = false;
+    if (activeBank === 'ALL') {
+      bankMatch = true;
+    } else if (activeBank === 'OTHER') {
+      bankMatch = !bank.includes('vietcom') && !bank.includes('vcb') && !bank.includes('techcom') && !bank.includes('tcb') && !bank.includes('mb');
+    } else {
+      const target = activeBank.toLowerCase();
+      bankMatch = bank.includes(target)
+        || (target === 'vietcombank' && bank.includes('vcb'))
+        || (target === 'techcombank' && bank.includes('tcb'))
+        || (target === 'mb bank' && bank.includes('mb'));
+    }
     const textMatch = !q || text.includes(q);
     item.style.display = bankMatch && textMatch ? '' : 'none';
     if (bankMatch && textMatch) visible++;

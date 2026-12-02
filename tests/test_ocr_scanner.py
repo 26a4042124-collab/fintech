@@ -215,8 +215,9 @@ class TestScanWithFallback:
     def test_scan_without_api_key(self, monkeypatch):
         """Test fallback khi không có API key"""
         # Mock không có GEMINI_API_KEY
-        import modules.ocr_scanner as ocr_module
-        monkeypatch.setattr(ocr_module, 'GEMINI_API_KEY', None)
+        import modules.ocr.ocr_scanner as ocr_module
+        monkeypatch.setattr(ocr_module, 'GEMINI_API_KEY', '')
+        monkeypatch.delenv('GEMINI_API_KEY', raising=False)
         
         img_bytes = create_test_image()
         result = scan_with_fallback(img_bytes)
@@ -226,7 +227,7 @@ class TestScanWithFallback:
     
     def test_scan_without_gemini_library(self, monkeypatch):
         """Test fallback khi không có thư viện Gemini"""
-        import modules.ocr_scanner as ocr_module
+        import modules.ocr.ocr_scanner as ocr_module
         monkeypatch.setattr(ocr_module, 'GEMINI_AVAILABLE', False)
         
         img_bytes = create_test_image()

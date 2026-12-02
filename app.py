@@ -77,6 +77,7 @@ from modules.otp_service import (
     OTP_EXPIRE_SECONDS
 )
 from modules.database import (
+    Category,
     SavingsGoal,
     SessionLocal,
     SystemSetting,
@@ -151,16 +152,35 @@ def save_system_settings(settings):
             db.rollback()
             raise
 
+REG_OTP_STORE = {}
+REG_OTP_LOCK = Lock()
+REG_OTP_MAX_ATTEMPTS = 5
+
+
+def _compact_session_user(sanitized):
+    """Giữ session cookie gọn (< 4KB) bằng cách không nhồi mảng giao dịch lớn vào cookie."""
+    if not isinstance(sanitized, dict):
+        return sanitized
+    compact = dict(sanitized)
+    compact.pop('custom_transactions', None)
+    return compact
+
+
 def get_current_user():
     if 'user' not in session:
         return None
-    user_id = session['user'].get('id')
+    user_id = (session.get('user') or {}).get('id')
+    if not user_id:
+        session.clear()
+        return None
     db_user = get_user_by_id(user_id)
-    if db_user:
-        sanitized = sanitize_user(db_user)
-        session['user'] = sanitized
-        return sanitized
-    return session['user']
+    if not db_user or str(db_user.get('status', '')).lower() == 'locked':
+        session.clear()
+        return None
+    sanitized = sanitize_user(db_user)
+    session['user'] = _compact_session_user(sanitized)
+    return sanitized
+
 
 # ==========================================================================
 # Helpers & Auth Functions
@@ -169,10 +189,19 @@ def login_required(f):
     from functools import wraps
     @wraps(f)
     def decorated(*args, **kwargs):
+        is_api = request.path.startswith('/api/')
         if 'user' not in session:
+            if is_api:
+                return jsonify({"success": False, "ok": False, "message": "Vui lòng đăng nhập!", "error": "Vui lòng đăng nhập!"}), 401
+            return redirect(url_for('login'))
+        user = get_current_user()
+        if not user:
+            if is_api:
+                return jsonify({"success": False, "ok": False, "message": "Phiên đăng nhập không hợp lệ hoặc tài khoản đã bị khóa!", "error": "Phiên đăng nhập không hợp lệ hoặc tài khoản đã bị khóa!"}), 401
             return redirect(url_for('login'))
         return f(*args, **kwargs)
     return decorated
+
 
 def get_financial_data():
     user = get_current_user() or session.get('user', {})
@@ -194,19 +223,32 @@ def get_financial_data():
     health_data['consents'] = user_consents
     return enriched_txns_sorted, health_data
 
+
 def _parse_vnd_amount(raw_val, default=None):
-    """Chuẩn hóa số tiền VNĐ từ số nguyên/thực hoặc chuỗi định dạng (vd: '18.000.000đ')."""
+    """Chuẩn hóa số tiền VNĐ (giữ đúng dấu âm và xử lý chính xác float như 50000.0 -> 50000)."""
+    import math
     if raw_val is None or isinstance(raw_val, bool):
         return default
     if isinstance(raw_val, (int, float)):
+        if math.isnan(raw_val) or math.isinf(raw_val):
+            return default
         return int(round(raw_val))
     s = str(raw_val).strip().lower().replace('vnđ', '').replace('vnd', '').replace('đ', '').strip()
     if not s:
         return default
+    neg = s.startswith('-')
+    if neg:
+        s = s[1:].strip()
+    # Số thập phân chuẩn (vd 50000.0, 50000.50) — không coi dấu chấm ngàn .000 là thập phân
     if re.fullmatch(r'\d+(\.\d{1,2})?', s):
-        return int(round(float(s)))
+        val = int(round(float(s)))
+        return -val if neg else val
+    # Số có dấu phân cách ngàn Việt Nam (vd 18.000.000 hoặc 18,000,000)
     digits = re.sub(r'[^\d]', '', s)
-    return int(digits) if digits else default
+    if not digits:
+        return default
+    val = int(digits)
+    return -val if neg else val
 
 def get_bucket_labels(user):
     """Tạo nhãn 3 rổ ngân sách theo tỷ lệ người dùng đã tự chia hoặc gợi ý theo thu nhập."""
@@ -240,7 +282,7 @@ def landing_page():
 # ==========================================================================
 @app.route('/register', methods=['GET', 'POST'])
 def register():
-    if 'user' in session:
+    if 'user' in session and get_current_user():
         return redirect(url_for('dashboard'))
     error = None
     email = ''
@@ -249,107 +291,144 @@ def register():
         if not email or '@' not in email or '.' not in email.split('@')[-1]:
             error = 'Vui lòng nhập địa chỉ email hợp lệ!'
         else:
-            # Sinh OTP và gửi email
-            otp = generate_otp()
-            result = send_otp_email(email, otp)
-            if result['success']:
-                session['reg_email_contact'] = email
-                session['reg_otp_code']      = otp
-                session['reg_otp_created_at'] = time.time()
-                return redirect(url_for('register_otp'))
+            # Kiểm tra email đã tồn tại trước khi gửi OTP
+            with SessionLocal() as db:
+                exists = db.query(User.id).filter(User.email.ilike(email)).first()
+            if exists:
+                error = 'Email này đã được đăng ký! Vui lòng đăng nhập hoặc dùng email khác.'
             else:
-                # Nếu chưa cấu hình mail, vẫn cho qua nhưng hiện cảnh báo
-                import os as _os
-                if not _os.environ.get('MAIL_SENDER'):
-                    # Dev mode: bypass, hiện OTP trên flash
+                otp = generate_otp()
+                result = send_otp_email(email, otp)
+                if result['success'] or not os.environ.get('MAIL_SENDER'):
+                    token = secrets.token_hex(16)
+                    with REG_OTP_LOCK:
+                        # Dọn bớt phiên OTP quá hạn
+                        now_ts = time.time()
+                        for k in list(REG_OTP_STORE.keys()):
+                            if now_ts - REG_OTP_STORE[k]['created_at'] > OTP_EXPIRE_SECONDS * 2:
+                                REG_OTP_STORE.pop(k, None)
+                        REG_OTP_STORE[token] = {
+                            'email': email,
+                            'otp': otp,
+                            'created_at': now_ts,
+                            'attempts': 0,
+                        }
                     session['reg_email_contact'] = email
-                    session['reg_otp_code']      = otp
-                    session['reg_otp_created_at'] = time.time()
-                    session['dev_otp_hint']       = otp   # chỉ hiện ở dev
+                    session['reg_otp_token'] = token
+                    session.pop('reg_otp_verified', None)
+                    if not result['success'] and not os.environ.get('MAIL_SENDER'):
+                        session['dev_otp_hint'] = otp
                     return redirect(url_for('register_otp'))
                 error = f'Không thể gửi email: {result["error"]}'
     return render_template('register.html', error=error, email=email)
 
+
 @app.route('/register/otp', methods=['GET', 'POST'])
 def register_otp():
-    if 'reg_email_contact' not in session:
+    if 'reg_email_contact' not in session or 'reg_otp_token' not in session:
         return redirect(url_for('register'))
     error = None
+    token = session.get('reg_otp_token')
     if request.method == 'POST':
         action = request.form.get('action', 'verify')
-        # Gửi lại OTP
         if action == 'resend':
             otp = generate_otp()
             email = session['reg_email_contact']
             result = send_otp_email(email, otp)
-            session['reg_otp_code']       = otp
-            session['reg_otp_created_at'] = time.time()
-            session.pop('dev_otp_hint', None)
-            if result['success']:
-                session['resend_success'] = True
-            elif not os.environ.get('MAIL_SENDER'):
-                session['dev_otp_hint'] = otp
-            return redirect(url_for('register_otp'))
-        # Xác minh OTP
-        otp_input = request.form.get('otp', '').strip()
-        stored_otp = session.get('reg_otp_code', '')
-        created_at = session.get('reg_otp_created_at', 0)
-        result = verify_otp(stored_otp, created_at, otp_input)
-        if result['valid']:
-            session['reg_otp_verified'] = True
-            session.pop('dev_otp_hint', None)
-            session.pop('resend_success', None)
-            return redirect(url_for('register_create'))
+            if result['success'] or not os.environ.get('MAIL_SENDER'):
+                with REG_OTP_LOCK:
+                    REG_OTP_STORE[token] = {
+                        'email': email,
+                        'otp': otp,
+                        'created_at': time.time(),
+                        'attempts': 0,
+                    }
+                session.pop('dev_otp_hint', None)
+                if result['success']:
+                    session['resend_success'] = True
+                else:
+                    session['dev_otp_hint'] = otp
+                return redirect(url_for('register_otp'))
+            else:
+                error = f'Không thể gửi lại OTP: {result.get("error", "Lỗi máy chủ mail")}'
         else:
-            error = result['reason']
+            otp_input = request.form.get('otp', '').strip()
+            with REG_OTP_LOCK:
+                record = REG_OTP_STORE.get(token)
+            if not record:
+                error = 'Phiên OTP đã hết hạn. Vui lòng gửi lại mã mới!'
+            elif record['attempts'] >= REG_OTP_MAX_ATTEMPTS:
+                error = 'Bạn đã nhập sai OTP quá 5 lần. Vui lòng nhấn Gửi lại mã mới!'
+            else:
+                result = verify_otp(record['otp'], record['created_at'], otp_input)
+                if result['valid']:
+                    with REG_OTP_LOCK:
+                        REG_OTP_STORE.pop(token, None)
+                    session['reg_otp_verified'] = True
+                    session.pop('dev_otp_hint', None)
+                    session.pop('resend_success', None)
+                    return redirect(url_for('register_create'))
+                else:
+                    with REG_OTP_LOCK:
+                        if token in REG_OTP_STORE:
+                            REG_OTP_STORE[token]['attempts'] += 1
+                    error = result['reason']
 
-    email        = session.get('reg_email_contact', '')
-    dev_hint     = session.pop('dev_otp_hint', None)
-    resend_ok    = session.pop('resend_success', False)
+    email = session.get('reg_email_contact', '')
+    dev_hint = session.pop('dev_otp_hint', None)
+    resend_ok = session.pop('resend_success', False)
     mail_configured = bool(os.environ.get('MAIL_SENDER'))
-    return render_template('register_otp.html',
+    return render_template(
+        'register_otp.html',
         contact=email,
         contact_type='email',
         error=error,
         dev_hint=dev_hint,
         resend_ok=resend_ok,
-        mail_configured=mail_configured
+        mail_configured=mail_configured,
     )
+
 
 @app.route('/register/create', methods=['GET', 'POST'])
 def register_create():
     if not session.get('reg_otp_verified'):
         return redirect(url_for('register'))
     error = None
-    form_data = {}
+    verified_email = (session.get('reg_email_contact') or '').strip().lower()
+    form_data = {'email': verified_email, 'phone': session.get('reg_phone', '')}
+    min_pwd_len = max(4, int(load_system_settings().get('min_password_length', 6) or 6))
     if request.method == 'POST':
         full_name = request.form.get('full_name', '').strip()
-        email = request.form.get('email', '').strip()
+        email = verified_email or request.form.get('email', '').strip().lower()
+        phone = (request.form.get('phone') or request.form.get('phone_display') or '').strip()
         password = request.form.get('password', '').strip()
         confirm = request.form.get('confirm_password', '').strip()
-        form_data = {'full_name': full_name, 'email': email}
+        form_data = {'full_name': full_name, 'email': email, 'phone': phone}
         if not full_name:
             error = 'Vui lòng nhập họ và tên!'
         elif not email or '@' not in email:
             error = 'Email không hợp lệ!'
-        elif len(password) < 6:
-            error = 'Mật khẩu phải có ít nhất 6 ký tự!'
+        elif verified_email and email.lower() != verified_email:
+            error = 'Email đăng ký phải khớp với email đã xác thực OTP!'
+        elif len(password) < min_pwd_len:
+            error = f'Mật khẩu phải có ít nhất {min_pwd_len} ký tự!'
         elif password != confirm:
             error = 'Mật khẩu xác nhận không khớp!'
         else:
             session['reg_full_name'] = full_name
             session['reg_email'] = email
+            session['reg_phone'] = phone
             session['reg_password'] = password
             return redirect(url_for('register_goals'))
-    # Pre-fill email từ bước nhập contact
-    prefill_email = session.get('reg_email_contact', '')
-    form_data.setdefault('email', prefill_email)
-    return render_template('register_create.html', error=error, form_data=form_data)
+    return render_template('register_create.html', error=error, form_data=form_data, phone=form_data.get('phone', ''), min_pwd_len=min_pwd_len)
+
 
 @app.route('/register/goals', methods=['GET', 'POST'])
 def register_goals():
     if not session.get('reg_otp_verified'):
         return redirect(url_for('register'))
+    if not session.get('reg_full_name') or not session.get('reg_email') or not session.get('reg_password'):
+        return redirect(url_for('register_create'))
     if request.method == 'POST':
         goals = request.form.getlist('goals')
         phone = session.get('reg_phone', '')
@@ -387,10 +466,9 @@ def register_goals():
             monthly_income=monthly_income,
             budget_ratio=custom_ratio,
         )
-        # Xóa session đăng ký
-        for key in ['reg_phone', 'reg_otp_verified', 'reg_full_name', 'reg_email', 'reg_password']:
-            session.pop(key, None)
         if result['success']:
+            for key in ['reg_phone', 'reg_otp_verified', 'reg_full_name', 'reg_email', 'reg_password', 'reg_email_contact', 'reg_otp_token']:
+                session.pop(key, None)
             session['register_success'] = True
             return redirect(url_for('login'))
         else:
@@ -402,25 +480,31 @@ def register_goals():
 # ==========================================================================
 @app.route('/login', methods=['GET', 'POST'])
 def login():
-    # Cho phép truy cập thẳng vào trang login hoặc chuyển tiếp nếu user bấm tiếp tục
     if request.args.get('continue') and 'user' in session:
-        if session['user'].get('role') == 'admin':
-            return redirect(url_for('admin_overview'))
-        return redirect(url_for('dashboard'))
+        cur_u = get_current_user()
+        if cur_u:
+            if cur_u.get('role') == 'admin':
+                return redirect(url_for('admin_overview'))
+            return redirect(url_for('dashboard'))
 
     error = None
     username = ''
     register_success = session.pop('register_success', False)
-    current_session_user = session.get('user')
+    current_session_user = get_current_user() if 'user' in session else None
 
     if request.method == 'POST':
         username = request.form.get('username', '').strip()
         password = request.form.get('password', '').strip()
-        auth_result = authenticate_user(username, password)
+        auth_result = authenticate_user(username, password, log_event=False)
         if auth_result.get('success'):
             user_data = auth_result['user']
-            session['user'] = user_data
-            
+            # Xóa sạch session cũ tránh rò rỉ dữ liệu giữa 2 tài khoản trên cùng trình duyệt
+            session.clear()
+            timeout_mins = max(5, int(load_system_settings().get('session_timeout_minutes', 60) or 60))
+            app.permanent_session_lifetime = timedelta(minutes=timeout_mins)
+            session.permanent = True
+            session['user'] = _compact_session_user(user_data)
+
             action_label = "Đăng nhập Admin" if user_data.get('role') == 'admin' else "Đăng nhập User"
             log_action(
                 actor=user_data['username'],
@@ -430,7 +514,7 @@ def login():
                 details=f"Người dùng đăng nhập thành công vào vai trò {user_data.get('role', 'user').upper()}",
                 ip=request.remote_addr or "127.0.0.1"
             )
-            
+
             if user_data.get('role') == 'admin':
                 return redirect(url_for('admin_overview'))
             return redirect(url_for('dashboard'))
@@ -444,12 +528,13 @@ def login():
                 details=error,
                 ip=request.remote_addr or "127.0.0.1"
             )
-            
-    return render_template('login.html', 
-        error=error, 
-        username=username, 
+
+    return render_template(
+        'login.html',
+        error=error,
+        username=username,
         register_success=register_success,
-        current_session_user=current_session_user
+        current_session_user=current_session_user,
     )
 
 @app.route('/logout')
@@ -489,7 +574,13 @@ def _get_latest_ocr_receipt_context(user, enriched_txns):
 
     latest = ocr_txns[0]
     latest_ref = str(latest.get('reference_code') or '')
-    grouped = [t for t in ocr_txns if latest_ref and str(t.get('reference_code') or '') == latest_ref] or [latest]
+    latest_group_ref = re.sub(r'\.\d+$', '', latest_ref) if latest_ref.startswith('OCR.') else latest_ref
+    grouped = [
+        t for t in ocr_txns
+        if latest_group_ref and (
+            re.sub(r'\.\d+$', '', str(t.get('reference_code') or '')) == latest_group_ref
+        )
+    ] or [latest]
 
     merchant = 'Cửa hàng'
     items = []
@@ -534,8 +625,9 @@ def _load_credit_accounts(user):
             CreditAccount.status == "ACTIVE",
         ).order_by(CreditAccount.id).all()
 
-        # Tạo thẻ mẫu 1 lần cho tài khoản demo để test bằng mắt
-        if (not rows and SEED_DEMO_CREDIT_CARD
+        # Tạo thẻ mẫu 1 lần duy nhất cho tài khoản demo (không tạo lại nếu user đã đóng thẻ)
+        total_cards_ever = db.query(CreditAccount).filter_by(user_id=user_id).count()
+        if (total_cards_ever == 0 and SEED_DEMO_CREDIT_CARD
                 and (user or {}).get('username') == 'nguyen_van_a'):
             db.add(CreditAccount(
                 id=f"CRD_{uuid.uuid4().hex[:16]}",
@@ -653,6 +745,26 @@ def admin_overview():
     total_events_count = len(all_logs)
     recent_logs = get_audit_logs(limit=5)
     
+    # Thống kê thực từ SQLite (không hardcode)
+    db_path = os.path.join(app.root_path, "data", "finlab.db")
+    db_size_kb = round(os.path.getsize(db_path) / 1024.0, 1) if os.path.exists(db_path) else 0.0
+    db_size_label = f"{db_size_kb / 1024.0:.2f} MB" if db_size_kb >= 1024 else f"{db_size_kb:.1f} KB"
+    
+    with session_scope() as db:
+        total_transactions_count = db.query(Transaction).count()
+        total_wallets_count = db.query(Wallet).filter(Wallet.connection_status != "ARCHIVED").count()
+        total_consents_active = db.query(BankConsent).filter(BankConsent.status == "ACTIVE").count()
+
+    # Đếm phân loại sự kiện thực tế cho biểu đồ tổng quan
+    login_events = sum(1 for l in all_logs if "đăng nhập" in str(l.get('action', '')).lower())
+    banking_events = sum(1 for l in all_logs if any(k in str(l.get('action', '')).lower() for k in ("open banking", "đồng bộ", "ví", "consent", "ủy quyền", "quyền")))
+    admin_events = sum(1 for l in all_logs if any(k in str(l.get('action', '')).lower() for k in ("danh mục", "khóa", "mở khóa", "phân quyền", "mật khẩu", "cài đặt")))
+    other_events = max(0, total_events_count - login_events - banking_events - admin_events)
+    event_breakdown = {
+        "labels": ["Đăng nhập", "Open Banking & Ví", "Quản trị & Cấu hình", "Giao dịch & Khác"],
+        "counts": [login_events, banking_events, admin_events, other_events],
+    }
+
     return render_template(
         'admin/overview.html',
         active_page='overview',
@@ -663,7 +775,12 @@ def admin_overview():
         total_categories=total_categories_count,
         total_events=total_events_count,
         bank_counts=bank_counts,
-        recent_logs=recent_logs
+        recent_logs=recent_logs,
+        db_size_label=db_size_label,
+        total_transactions=total_transactions_count,
+        total_wallets=total_wallets_count,
+        total_consents_active=total_consents_active,
+        event_breakdown=event_breakdown,
     )
 
 # TRANG 2 — USER MANAGEMENT
@@ -748,8 +865,13 @@ def admin_api_change_role(user_id):
 @admin_required
 def admin_api_reset_password(user_id):
     admin = get_current_user()
-    data = request.get_json() or {}
-    new_pwd = data.get('password', 'password123')
+    data = request.get_json(silent=True) or {}
+    new_pwd = str(data.get('password') or '').strip()
+    min_len = max(4, int(load_system_settings().get('min_password_length', 6) or 6))
+    if not new_pwd:
+        new_pwd = 'password123'
+    if len(new_pwd) < min_len:
+        return jsonify({"success": False, "message": f"Mật khẩu đặt lại phải có ít nhất {min_len} ký tự!"}), 400
     
     success, message = reset_user_password(user_id, new_pwd, admin_user=admin)
     if success:
@@ -760,19 +882,30 @@ def admin_api_reset_password(user_id):
 @admin_required
 def admin_api_add_category():
     admin = get_current_user()
-    data = request.get_json() or {}
-    name = data.get('name', '').strip()
-    cat_type = data.get('type', 'EXPENSE')
-    bucket = data.get('bucket', 'WANTS')
-    icon = data.get('icon', 'fa-tag').strip()
-    color = data.get('color', '#6366f1')
+    data = request.get_json(silent=True) or {}
+    name = str(data.get('name') or '').strip()
+    cat_type = str(data.get('type') or 'EXPENSE').strip().upper()
+    bucket = str(data.get('bucket') or ('INCOME' if cat_type == 'INCOME' else 'WANTS')).strip().upper()
+    icon = str(data.get('icon') or 'fa-tag').strip()
+    color = str(data.get('color') or '#6366f1').strip()
     keywords = data.get('keywords', [])
     
     if not name:
         return jsonify({"success": False, "message": "Vui lòng nhập tên danh mục!"}), 400
+    if cat_type not in ('EXPENSE', 'INCOME'):
+        return jsonify({"success": False, "message": "Loại danh mục chỉ hỗ trợ EXPENSE hoặc INCOME!"}), 400
+    if bucket not in ('NEEDS', 'WANTS', 'SAVINGS', 'INCOME'):
+        return jsonify({"success": False, "message": "Rổ ngân sách không hợp lệ!"}), 400
+    if not re.fullmatch(r'#[0-9a-fA-F]{3,8}', color):
+        color = '#6366f1'
+    if not re.fullmatch(r'fa-[a-z0-9-]+', icon):
+        icon = 'fa-tag'
         
     categories = load_categories()
-    new_id = f"cat_custom_{int(time.time()*1000)%1000000}"
+    if any(c.get('name', '').strip().lower() == name.lower() and str(c.get('type', '')).upper() == cat_type for c in categories):
+        return jsonify({"success": False, "message": f"Danh mục '{name}' ({cat_type}) đã tồn tại!"}), 400
+
+    new_id = f"cat_custom_{uuid.uuid4().hex[:10]}"
     
     new_cat = {
         "id": new_id,
@@ -783,11 +916,14 @@ def admin_api_add_category():
         "color": color,
         "is_default": False,
         "is_hidden": False,
-        "keywords": keywords if isinstance(keywords, list) else [keywords]
+        "keywords": [str(k).strip() for k in (keywords if isinstance(keywords, list) else [keywords]) if str(k).strip()]
     }
     
     categories.append(new_cat)
-    save_categories(categories)
+    try:
+        save_categories(categories)
+    except Exception as e:
+        return jsonify({"success": False, "message": f"Không thể lưu danh mục: {str(e)}"}), 400
     
     log_action(
         actor=admin.get('username', 'admin'),
@@ -803,41 +939,63 @@ def admin_api_add_category():
 @admin_required
 def admin_api_update_category(cat_id):
     admin = get_current_user()
-    data = request.get_json() or {}
-    name = data.get('name', '').strip()
-    cat_type = data.get('type', 'EXPENSE')
-    bucket = data.get('bucket', 'WANTS')
-    icon = data.get('icon', 'fa-tag').strip()
-    color = data.get('color', '#6366f1')
+    data = request.get_json(silent=True) or {}
+    name = str(data.get('name') or '').strip()
+    cat_type = str(data.get('type') or 'EXPENSE').strip().upper()
+    bucket = str(data.get('bucket') or 'WANTS').strip().upper()
+    icon = str(data.get('icon') or 'fa-tag').strip()
+    color = str(data.get('color') or '#6366f1').strip()
     keywords = data.get('keywords', [])
+
+    if cat_type not in ('EXPENSE', 'INCOME'):
+        return jsonify({"success": False, "message": "Loại danh mục không hợp lệ!"}), 400
+    if bucket not in ('NEEDS', 'WANTS', 'SAVINGS', 'INCOME'):
+        return jsonify({"success": False, "message": "Rổ ngân sách không hợp lệ!"}), 400
+    if not re.fullmatch(r'#[0-9a-fA-F]{3,8}', color):
+        color = '#6366f1'
+    if not re.fullmatch(r'fa-[a-z0-9-]+', icon):
+        icon = 'fa-tag'
     
     categories = load_categories()
     found = False
+    final_name = name
     
     for i, c in enumerate(categories):
         if c.get('id') == cat_id:
-            categories[i]['name'] = name or categories[i]['name']
+            final_name = name or categories[i]['name']
+            # Kiểm tra trùng tên + loại với danh mục khác
+            if any(
+                other.get('id') != cat_id
+                and other.get('name', '').strip().lower() == final_name.lower()
+                and str(other.get('type', '')).upper() == cat_type
+                for other in categories
+            ):
+                return jsonify({"success": False, "message": f"Danh mục '{final_name}' ({cat_type}) đã tồn tại!"}), 400
+            categories[i]['name'] = final_name
             categories[i]['type'] = cat_type
             categories[i]['bucket'] = bucket
             categories[i]['icon'] = icon
             categories[i]['color'] = color
-            categories[i]['keywords'] = keywords if isinstance(keywords, list) else [keywords]
+            categories[i]['keywords'] = [str(k).strip() for k in (keywords if isinstance(keywords, list) else [keywords]) if str(k).strip()]
             found = True
             break
             
     if not found:
         return jsonify({"success": False, "message": "Không tìm thấy danh mục!"}), 404
         
-    save_categories(categories)
+    try:
+        save_categories(categories)
+    except Exception as e:
+        return jsonify({"success": False, "message": f"Không thể cập nhật danh mục: {str(e)}"}), 400
     log_action(
         actor=admin.get('username', 'admin'),
         action="Chỉnh sửa danh mục",
-        target=f"{name} ({cat_id})",
+        target=f"{final_name} ({cat_id})",
         result="Success",
         details="Cập nhật thông tin và từ khóa ánh xạ NLP"
     )
     
-    return jsonify({"success": True, "message": f"Đã cập nhật danh mục '{name}' thành công!"})
+    return jsonify({"success": True, "message": f"Đã cập nhật danh mục '{final_name}' thành công!"})
 
 @app.route('/admin/api/categories/<cat_id>/toggle-hidden', methods=['POST'])
 @admin_required
@@ -879,24 +1037,36 @@ def admin_api_toggle_hide_category(cat_id):
 @admin_required
 def admin_api_save_settings():
     admin = get_current_user()
-    data = request.get_json() or {}
+    data = request.get_json(silent=True) or {}
     current = load_system_settings()
     
-    current['app_name'] = data.get('app_name', current.get('app_name'))
-    current['currency'] = data.get('currency', current.get('currency'))
-    current['date_format'] = data.get('date_format', current.get('date_format'))
-    current['session_timeout_minutes'] = int(data.get('session_timeout_minutes', 60))
-    current['min_password_length'] = int(data.get('min_password_length', 6))
+    try:
+        timeout_mins = int(data.get('session_timeout_minutes', current.get('session_timeout_minutes', 60)))
+        min_pwd = int(data.get('min_password_length', current.get('min_password_length', 6)))
+    except (ValueError, TypeError):
+        return jsonify({"success": False, "message": "Tham số thời gian phiên hoặc độ dài mật khẩu phải là số nguyên!"}), 400
+
+    if not (5 <= timeout_mins <= 1440):
+        return jsonify({"success": False, "message": "Thời gian hết hạn phiên phải nằm trong khoảng 5 – 1440 phút!"}), 400
+    if not (4 <= min_pwd <= 32):
+        return jsonify({"success": False, "message": "Độ dài mật khẩu tối thiểu phải nằm trong khoảng 4 – 32 ký tự!"}), 400
+
+    current['app_name'] = str(data.get('app_name') or current.get('app_name') or 'FinLab')[:60]
+    current['currency'] = str(data.get('currency') or current.get('currency') or 'VNĐ')[:16]
+    current['date_format'] = str(data.get('date_format') or current.get('date_format') or 'DD/MM/YYYY')[:20]
+    current['session_timeout_minutes'] = timeout_mins
+    current['min_password_length'] = min_pwd
     current['open_banking_sandbox'] = bool(data.get('open_banking_sandbox', True))
     
     save_system_settings(current)
+    app.permanent_session_lifetime = timedelta(minutes=timeout_mins)
     
     log_action(
         actor=admin.get('username', 'admin'),
         action="Lưu cài đặt hệ thống",
         target="Cấu hình FinLab",
         result="Success",
-        details="Cập nhật các tham số cấu hình hệ thống"
+        details=f"Timeout={timeout_mins}m, MinPwd={min_pwd}, Sandbox={current['open_banking_sandbox']}"
     )
     
     return jsonify({"success": True, "message": "Đã lưu cài đặt hệ thống thành công!"})
@@ -947,7 +1117,7 @@ def api_update_budget_ratio():
 
     updated_user = update_user(user_id, updates)
     if updated_user:
-        session['user'] = updated_user
+        session['user'] = _compact_session_user(updated_user)
         session.modified = True
         _, health_data = get_financial_data()
         updated_income = updated_user.get('monthly_income', 18000000)
@@ -993,10 +1163,8 @@ def api_budget_suggestion():
     })
 
 @app.route('/api/goals', methods=['GET', 'POST'])
+@login_required
 def api_goals():
-    if 'user' not in session:
-        return jsonify({"success": False, "message": "Chưa đăng nhập"}), 401
-        
     user = get_current_user()
     user_id = user['id']
     goals = user.get('savings_goals', [])
@@ -1004,20 +1172,22 @@ def api_goals():
     if request.method == 'GET':
         return jsonify({"success": True, "goals": goals})
         
-    data = request.get_json() or {}
-    name = data.get('name', '').strip()
-    target_amount = float(data.get('target') or data.get('target_amount') or 0)
-    current_amount = float(data.get('current') or data.get('current_amount') or 0)
-    deadline = data.get('deadline', '')
-    icon = (data.get('icon') or 'bullseye').replace('fa-', '')
-    color = data.get('color', '#3b82f6')
-    category = data.get('category', 'Mục tiêu')
+    data = request.get_json(silent=True) or {}
+    name = str(data.get('name') or '').strip()
+    target_amount = _parse_vnd_amount(data.get('target') if data.get('target') is not None else data.get('target_amount'), default=0)
+    current_amount = _parse_vnd_amount(data.get('current') if data.get('current') is not None else data.get('current_amount'), default=0)
+    deadline = str(data.get('deadline') or '').strip()
+    icon = str(data.get('icon') or 'bullseye').replace('fa-', '').strip()
+    color = str(data.get('color') or '#3b82f6').strip()
+    category = str(data.get('category') or 'Mục tiêu').strip()
     
-    if not name or target_amount <= 0:
+    if not name or not target_amount or target_amount <= 0:
         return jsonify({"success": False, "message": "Vui lòng nhập tên mục tiêu và số tiền lớn hơn 0!"}), 400
+    if current_amount is None or current_amount < 0:
+        return jsonify({"success": False, "message": "Số tiền hiện tại không hợp lệ!"}), 400
         
     new_goal = {
-        "id": f"goal_{int(time.time()*1000)%1000000}",
+        "id": f"goal_{uuid.uuid4().hex[:10]}",
         "name": name,
         "target": int(target_amount),
         "target_amount": int(target_amount),
@@ -1032,7 +1202,7 @@ def api_goals():
     
     goals.append(new_goal)
     updated_user = update_user_field(user_id, 'savings_goals', goals)
-    session['user'] = updated_user
+    session['user'] = _compact_session_user(updated_user)
     
     log_action(
         actor=user['username'],
@@ -1045,60 +1215,92 @@ def api_goals():
     return jsonify({"success": True, "message": f"Đã tạo mục tiêu '{name}' thành công!", "goal": new_goal})
 
 @app.route('/api/goals/<goal_id>/deposit', methods=['POST'])
+@login_required
 def api_goal_deposit(goal_id):
-    if 'user' not in session:
-        return jsonify({"success": False, "message": "Chưa đăng nhập"}), 401
-        
-    data = request.get_json() or {}
-    amount = float(data.get('amount', 0))
-    if amount <= 0:
+    data = request.get_json(silent=True) or {}
+    amount = _parse_vnd_amount(data.get('amount'), default=0)
+    if not amount or amount <= 0:
         return jsonify({"success": False, "message": "Số tiền nạp phải lớn hơn 0!"}), 400
         
-    user = get_current_user() or session['user']
-    goals = user.get('savings_goals', [])
-    target_goal = None
-    
-    for g in goals:
-        if str(g.get('id')) == str(goal_id):
-            curr = float(g.get('current') or g.get('current_amount') or 0)
-            g['current'] = int(curr + amount)
-            g['current_amount'] = int(curr + amount)
-            target_goal = g
-            break
-            
-    if not target_goal:
-        return jsonify({"success": False, "message": "Không tìm thấy mục tiêu!"}), 404
-        
-    updated_user = update_user_field(user['id'], 'savings_goals', goals)
-    session['user'] = updated_user
+    user = get_current_user()
+    wallet_id = str(data.get('wallet_id') or '').strip()
+    now_iso = datetime.now().isoformat(timespec="seconds")
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+    with session_scope() as db:
+        db.execute(text("BEGIN IMMEDIATE"))
+        goal = db.query(SavingsGoal).filter_by(id=str(goal_id), user_id=user['id']).first()
+        if not goal:
+            return jsonify({"success": False, "message": "Không tìm thấy mục tiêu!"}), 404
+
+        wallet = None
+        if wallet_id:
+            wallet = db.query(Wallet).filter(
+                Wallet.id == wallet_id,
+                Wallet.user_id == user['id'],
+                Wallet.connection_status != "ARCHIVED",
+            ).first()
+            if not wallet:
+                return jsonify({"success": False, "message": "Không tìm thấy ví nguồn!"}), 404
+            if wallet.current_balance < amount:
+                return jsonify({"success": False, "message": f"Số dư ví '{wallet.wallet_name}' không đủ!"}), 400
+            wallet.current_balance -= int(amount)
+            wallet.updated_at = now_iso
+
+            sav_cat = db.query(Category).filter(Category.category_name == "Tiết kiệm & Tích sản").first()
+            db.add(Transaction(
+                id=f"TXN_GOAL_{uuid.uuid4().hex[:12]}",
+                wallet_id=wallet.id,
+                category_id=sav_cat.id if sav_cat else None,
+                timestamp=now_str,
+                type="OUTFLOW",
+                amount=int(amount),
+                description=f"Nạp tiết kiệm vào hũ {goal.goal_name}",
+                source="MANUAL",
+                reference_code=f"GOAL.{int(time.time())}.{secrets.token_hex(2)}",
+            ))
+
+        goal.current_amount = int(goal.current_amount or 0) + int(amount)
+        goal_payload = {
+            "id": goal.id,
+            "name": goal.goal_name,
+            "target": goal.target_amount,
+            "target_amount": goal.target_amount,
+            "current": goal.current_amount,
+            "current_amount": goal.current_amount,
+        }
+        goal_name = goal.goal_name
+
+    refreshed = get_user_by_id(user['id'])
+    if refreshed:
+        session['user'] = _compact_session_user(sanitize_user(refreshed))
+        session['user_wallets'] = refreshed.get('wallets', [])
     
     log_action(
         actor=user['username'],
         action="Nạp tiền vào mục tiêu",
-        target=f"{target_goal['name']}",
+        target=goal_name,
         result="Success",
         details=f"Nạp {amount:,.0f} VNĐ"
     )
     
     return jsonify({
         "success": True, 
-        "message": f"Đã nạp thành công {amount:,.0f} VNĐ vào hũ '{target_goal['name']}'!",
-        "goal": target_goal
+        "message": f"Đã nạp thành công {amount:,.0f} VNĐ vào hũ '{goal_name}'!",
+        "goal": goal_payload
     })
 
 @app.route('/api/goals/<goal_id>', methods=['DELETE'])
+@login_required
 def api_delete_goal(goal_id):
-    if 'user' not in session:
-        return jsonify({"success": False, "message": "Chưa đăng nhập"}), 401
-        
-    user = get_current_user() or session.get('user')
-    if not user:
-        return jsonify({"success": False, "message": "Chưa đăng nhập"}), 401
+    user = get_current_user()
     goals = user.get('savings_goals', [])
     filtered = [g for g in goals if str(g.get('id')) != str(goal_id)]
+    if len(filtered) == len(goals):
+        return jsonify({"success": False, "message": "Không tìm thấy mục tiêu để xóa!"}), 404
     
     updated_user = update_user_field(user['id'], 'savings_goals', filtered)
-    session['user'] = updated_user
+    session['user'] = _compact_session_user(updated_user)
     
     log_action(
         actor=user['username'],
@@ -1111,26 +1313,33 @@ def api_delete_goal(goal_id):
     return jsonify({"success": True, "message": "Đã xóa mục tiêu thành công!"})
 
 @app.route('/api/user/round-up/config', methods=['POST'])
+@login_required
 def api_round_up_config():
-    if 'user' not in session:
-        return jsonify({"success": False, "message": "Chưa đăng nhập"}), 401
-        
-    data = request.get_json() or {}
+    data = request.get_json(silent=True) or {}
     user = get_current_user()
-    current_cfg = user.get('round_up', {"enabled": True, "step": 10000, "accumulated_total": 0})
+    current_cfg = dict(user.get('round_up') or {"enabled": True, "step": 10000, "accumulated_total": 0})
     
     if 'enabled' in data:
         current_cfg['enabled'] = bool(data['enabled'])
-        update_user_field(user['id'], 'round_up_enabled', current_cfg['enabled'])
     if 'step' in data:
-        step_val = int(data['step'])
-        if step_val in [10000, 50000]:
-            current_cfg['step'] = step_val
-    if 'target_goal_id' in data:
-        current_cfg['target_goal_id'] = data['target_goal_id']
+        try:
+            step_val = int(data['step'])
+        except (ValueError, TypeError):
+            return jsonify({"success": False, "message": "Bước làm tròn không hợp lệ (chỉ hỗ trợ 10.000đ hoặc 50.000đ)!"}), 400
+        if step_val not in (10000, 50000):
+            return jsonify({"success": False, "message": "Bước làm tròn chỉ hỗ trợ 10.000đ hoặc 50.000đ!"}), 400
+        current_cfg['step'] = step_val
+    if 'target_goal_id' in data or 'goal_id' in data:
+        new_gid = data.get('target_goal_id') if 'target_goal_id' in data else data.get('goal_id')
+        new_gid = str(new_gid).strip() if new_gid else None
+        current_cfg['target_goal_id'] = new_gid
+        current_cfg['goal_id'] = new_gid
         
-    updated_user = update_user_field(user['id'], 'round_up', current_cfg)
-    session['user'] = updated_user
+    try:
+        updated_user = update_user_field(user['id'], 'round_up', current_cfg)
+    except ValueError as e:
+        return jsonify({"success": False, "message": str(e)}), 400
+    session['user'] = _compact_session_user(updated_user)
     
     state_str = "Bật" if current_cfg['enabled'] else "Tắt"
     log_action(
@@ -1144,22 +1353,21 @@ def api_round_up_config():
     return jsonify({
         "success": True, 
         "message": "Cập nhật thiết lập Heo đất thành công!",
-        "round_up": current_cfg
+        "round_up": updated_user.get('round_up', current_cfg)
     })
 
 @app.route('/api/user/round-up/transfer', methods=['POST'])
+@login_required
 def api_round_up_transfer():
-    if 'user' not in session:
-        return jsonify({"success": False, "message": "Chưa đăng nhập"}), 401
-        
-    data = request.get_json() or {}
+    data = request.get_json(silent=True) or {}
     target_goal_id = data.get('goal_id')
     user = get_current_user()
     with session_scope() as db:
+        db.execute(text("BEGIN IMMEDIATE"))
         db_user = db.get(User, user["id"])
         if db_user is None:
             return jsonify({"success": False, "message": "Người dùng không tồn tại!"}), 404
-        acc_total = db_user.round_up_accumulated
+        acc_total = int(db_user.round_up_accumulated or 0)
         if acc_total <= 0:
             return jsonify({"success": False, "message": "Heo đất chưa có số dư để chuyển!"}), 400
         goal_query = db.query(SavingsGoal).filter(SavingsGoal.user_id == user["id"])
@@ -1174,7 +1382,9 @@ def api_round_up_transfer():
         db_user.round_up_accumulated = 0
         goal_name = target_goal.goal_name
         transferred_amount = acc_total
-    session['user'] = get_user_by_id(user["id"])
+    refreshed = get_user_by_id(user["id"])
+    if refreshed:
+        session['user'] = _compact_session_user(sanitize_user(refreshed))
     
     log_action(
         actor=user['username'],
@@ -1191,32 +1401,33 @@ def api_round_up_transfer():
     })
 
 @app.route('/api/user/category-budgets', methods=['POST'])
+@login_required
 def api_update_category_budgets():
-    if 'user' not in session:
-        return jsonify({"success": False, "message": "Chưa đăng nhập"}), 401
-        
-    data = request.get_json() or {}
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"success": False, "message": "Dữ liệu hạn mức phải là JSON object!"}), 400
     user = get_current_user()
+    valid_cat_names = {c['name'] for c in load_categories()}
     
-    current_budgets = user.get('category_limits', user.get('category_budgets', {}))
+    current_budgets = dict(user.get('category_limits') or user.get('category_budgets') or {})
+    updated_count = 0
     for cat, limit in data.items():
-        try:
-            val = int(limit)
-            if val >= 0:
-                current_budgets[cat] = val
-        except Exception:
-            pass
+        if cat not in valid_cat_names:
+            continue
+        val = _parse_vnd_amount(limit)
+        if val is not None and val >= 0:
+            current_budgets[cat] = val
+            updated_count += 1
             
-    update_user_field(user['id'], 'category_limits', current_budgets)
     updated_user = update_user_field(user['id'], 'category_budgets', current_budgets)
-    session['user'] = updated_user
+    session['user'] = _compact_session_user(updated_user)
     
     log_action(
         actor=user['username'],
         action="Cập nhật hạn mức chi tiêu",
         target="Hạn mức danh mục",
         result="Success",
-        details=f"Cập nhật trần chi tiêu cho {len(data)} danh mục"
+        details=f"Cập nhật trần chi tiêu cho {updated_count} danh mục"
     )
     
     return jsonify({
@@ -1226,24 +1437,28 @@ def api_update_category_budgets():
     })
 
 @app.route('/api/consent/toggle-scope', methods=['POST'])
+@login_required
 def api_consent_toggle_scope():
-    if 'user' not in session:
-        return jsonify({"success": False, "message": "Chưa đăng nhập"}), 401
-        
-    data = request.get_json() or {}
+    data = request.get_json(silent=True) or {}
     consent_id = data.get('consent_id') or data.get('bank_id')
-    scope_key = data.get('scope')
+    scope_key = str(data.get('scope') or '').strip()
     enabled = bool(data.get('enabled', True))
+
+    ALLOWED_SCOPES = {"read_balance", "read_transactions", "analyze_ai", "initiate_payment"}
+    if scope_key not in ALLOWED_SCOPES:
+        return jsonify({"success": False, "message": f"Phạm vi quyền '{scope_key}' không hợp lệ!"}), 400
     
-    user = get_current_user() or session['user']
+    user = get_current_user()
     consents = user.get('consents', [])
     updated = False
     bank_name = consent_id
     
     for c in consents:
         if c.get('consent_id') == consent_id or c.get('bank_id') == consent_id:
+            if c.get('status') != 'ACTIVE':
+                return jsonify({"success": False, "message": "Không thể sửa phạm vi trên ủy quyền đã thu hồi. Vui lòng cấp lại quyền trước!"}), 400
             if 'scopes' not in c:
-                c['scopes'] = {}
+                c['scopes'] = []
             if isinstance(c['scopes'], list):
                 if enabled and scope_key not in c['scopes']:
                     c['scopes'].append(scope_key)
@@ -1259,12 +1474,13 @@ def api_consent_toggle_scope():
         return jsonify({"success": False, "message": "Không tìm thấy ủy quyền cho ngân hàng này!"}), 404
         
     updated_user = update_user_field(user['id'], 'consents', consents)
-    session['user'] = updated_user
+    session['user'] = _compact_session_user(updated_user)
     
     scope_labels = {
         "read_balance": "Xem số dư",
         "read_transactions": "Xem lịch sử giao dịch",
-        "analyze_ai": "Phân tích AI PFM"
+        "analyze_ai": "Phân tích AI PFM",
+        "initiate_payment": "Khởi tạo thanh toán PIS",
     }
     
     log_action(
@@ -1278,28 +1494,37 @@ def api_consent_toggle_scope():
     return jsonify({
         "success": True, 
         "message": f"Đã cập nhật quyền '{scope_labels.get(scope_key, scope_key)}' cho {bank_name}!",
-        "consents": consents
+        "consents": updated_user.get('consents', consents)
     })
 
 @app.route('/api/consent/revoke', methods=['POST'])
+@login_required
 def api_consent_revoke():
-    if 'user' not in session:
-        return jsonify({"success": False, "message": "Chưa đăng nhập"}), 401
-        
-    data = request.get_json() or {}
+    data = request.get_json(silent=True) or {}
     consent_id = data.get('consent_id') or data.get('bank_id')
-    user = get_current_user() or session['user']
+    user = get_current_user()
     consents = user.get('consents', [])
-    bank_name = consent_id
+    bank_name = None
+    matched_cid = None
     
     for c in consents:
         if c.get('consent_id') == consent_id or c.get('bank_id') == consent_id:
             c['status'] = 'REVOKED'
             bank_name = c.get('bank_name', consent_id)
+            matched_cid = c.get('consent_id')
             break
+
+    if not matched_cid:
+        return jsonify({"success": False, "message": "Không tìm thấy ủy quyền cần thu hồi!"}), 404
             
     updated_user = update_user_field(user['id'], 'consents', consents)
-    session['user'] = updated_user
+    # Đồng bộ trạng thái ví liên kết sang DISCONNECTED
+    with session_scope() as db:
+        for w in db.query(Wallet).filter_by(user_id=user['id'], consent_id=matched_cid).all():
+            if w.connection_status == "CONNECTED":
+                w.connection_status = "DISCONNECTED"
+    refreshed = get_user_by_id(user['id'])
+    session['user'] = _compact_session_user(sanitize_user(refreshed)) if refreshed else _compact_session_user(updated_user)
     
     log_action(
         actor=user['username'],
@@ -1312,33 +1537,46 @@ def api_consent_revoke():
     return jsonify({
         "success": True, 
         "message": f"Đã thu hồi quyền truy cập của {bank_name}!",
-        "consents": consents
+        "consents": (refreshed or updated_user).get('consents', consents)
     })
 
 @app.route('/api/consent/reauthorize', methods=['POST'])
+@login_required
 def api_consent_reauthorize():
-    if 'user' not in session:
-        return jsonify({"success": False, "message": "Chưa đăng nhập"}), 401
-        
-    data = request.get_json() or {}
+    data = request.get_json(silent=True) or {}
     consent_id = data.get('consent_id') or data.get('bank_id')
-    user = get_current_user() or session['user']
+    user = get_current_user()
     consents = user.get('consents', [])
-    bank_name = consent_id
+    bank_name = None
+    matched_cid = None
     
     for c in consents:
         if c.get('consent_id') == consent_id or c.get('bank_id') == consent_id:
+            old_scopes = c.get('scopes') or []
+            had_pis = ("initiate_payment" in old_scopes) if isinstance(old_scopes, list) else bool(old_scopes.get("initiate_payment"))
             c['status'] = 'ACTIVE'
             now = datetime.now()
             c['granted_at'] = now.strftime("%Y-%m-%d")
             c['expires_at'] = (now + timedelta(days=90)).strftime("%Y-%m-%d")
             c['valid_until'] = (now + timedelta(days=90)).strftime("%Y-%m-%d")
-            c['scopes'] = ["read_balance", "read_transactions", "analyze_ai"]
+            restored_scopes = ["read_balance", "read_transactions", "analyze_ai"]
+            if had_pis:
+                restored_scopes.append("initiate_payment")
+            c['scopes'] = restored_scopes
             bank_name = c.get('bank_name', consent_id)
+            matched_cid = c.get('consent_id')
             break
+
+    if not matched_cid:
+        return jsonify({"success": False, "message": "Không tìm thấy ủy quyền để cấp lại!"}), 404
             
     updated_user = update_user_field(user['id'], 'consents', consents)
-    session['user'] = updated_user
+    with session_scope() as db:
+        for w in db.query(Wallet).filter_by(user_id=user['id'], consent_id=matched_cid).all():
+            if w.connection_status == "DISCONNECTED":
+                w.connection_status = "CONNECTED"
+    refreshed = get_user_by_id(user['id'])
+    session['user'] = _compact_session_user(sanitize_user(refreshed)) if refreshed else _compact_session_user(updated_user)
     
     log_action(
         actor=user['username'],
@@ -1351,7 +1589,7 @@ def api_consent_reauthorize():
     return jsonify({
         "success": True, 
         "message": f"Cấp lại quyền thành công cho {bank_name}!",
-        "consents": consents
+        "consents": (refreshed or updated_user).get('consents', consents)
     })
 
 # ==========================================================================
@@ -1374,47 +1612,157 @@ def transactions():
 @app.route('/add-transaction', methods=['GET', 'POST'])
 @login_required
 def add_transaction():
+    user = get_current_user() or session['user']
+    form_error = None
     if request.method == 'POST':
-        txn_type = request.form.get('type', 'OUTFLOW')
-        amount_raw = request.form.get('amount', '0').replace('.', '').replace(',', '').replace('đ', '').replace('VND', '').strip()
-        try:
-            amount = float(amount_raw)
-        except ValueError:
-            amount = 0
+        raw_type = str(request.form.get('type') or 'OUTFLOW').strip().upper()
+        is_transfer_tab = (raw_type == 'TRANSFER')
+        txn_type = 'INFLOW' if raw_type == 'INFLOW' else 'OUTFLOW'
+        amount = _parse_vnd_amount(request.form.get('amount', '0'), default=0)
 
         category = request.form.get('category', 'Khác').strip()
         bank = request.form.get('bank', 'Tiền mặt').strip()
+        wallet_id_req = request.form.get('wallet_id', '').strip()
         note = request.form.get('note', '').strip()
         txn_date = request.form.get('date', time.strftime('%Y-%m-%d')).strip()
+        if not re.fullmatch(r'\d{4}-\d{2}-\d{2}', txn_date):
+            txn_date = time.strftime('%Y-%m-%d')
         timestamp = f"{txn_date} {time.strftime('%H:%M:%S')}"
 
-        if amount > 0:
-            new_txn = {
-                "id": f"TXN_{int(time.time()*1000)}",
-                "timestamp": timestamp,
-                "bank": bank,
-                "account_number": "VÍ CÁ NHÂN",
-                "type": txn_type,
-                "amount": amount,
-                "description": f"{category}: {note}" if note else category,
-                "reference_code": f"APP.{int(time.time())}"
-            }
-            user = get_current_user() or session['user']
-            current_txns = user.get('custom_transactions') or session.get('custom_transactions', [])
-            updated_txns = [new_txn] + current_txns
-            update_user_field(user['id'], 'custom_transactions', updated_txns)
-            session['custom_transactions'] = updated_txns
-            session.modified = True
+        if not amount or amount <= 0:
+            form_error = 'Vui lòng nhập số tiền lớn hơn 0đ!'
+        else:
+            valid_cats = [
+                c['name'] for c in load_categories()
+                if not c.get('is_hidden', False)
+            ]
+            mapped_cat = (
+                map_category_to_allowed(category, valid_cats)
+                if txn_type == 'OUTFLOW'
+                else (category or 'Thu nhập khác')
+            )
+            desc = (
+                f"Chuyển tiền nội bộ: {note}" if (is_transfer_tab and note)
+                else ("Chuyển tiền nội bộ" if is_transfer_tab else (f"{category}: {note}" if note else category))
+            )
+            ref_code = f"APP.{int(time.time())}.{secrets.token_hex(3)}"
+            now_iso = datetime.now().isoformat(timespec="seconds")
+
+            with session_scope() as db:
+                db.execute(text("BEGIN IMMEDIATE"))
+                user_wallets = db.query(Wallet).filter(
+                    Wallet.user_id == user['id'],
+                    Wallet.connection_status != "ARCHIVED",
+                ).all()
+
+                target_wallet = None
+                if wallet_id_req:
+                    target_wallet = next((w for w in user_wallets if w.id == wallet_id_req), None)
+                bank_norm = remove_accents(bank).lower()
+                if target_wallet is None and bank_norm:
+                    target_wallet = next(
+                        (w for w in user_wallets if remove_accents(w.wallet_name).lower() == bank_norm),
+                        None,
+                    )
+                if target_wallet is None and bank_norm:
+                    target_wallet = next(
+                        (w for w in user_wallets
+                         if bank_norm in remove_accents(w.wallet_name).lower()
+                         or (w.wallet_type == "CASH" and ("tien mat" in bank_norm or "cash" in bank_norm))),
+                        None,
+                    )
+                if target_wallet is None and ("tien mat" in bank_norm or "cash" in bank_norm or not user_wallets):
+                    target_wallet = Wallet(
+                        id=f"wallet_cash_{uuid.uuid4().hex[:10]}",
+                        user_id=user['id'],
+                        wallet_name="Ví Tiền mặt",
+                        wallet_type="CASH",
+                        initial_balance=0,
+                        current_balance=0,
+                        currency="VND",
+                        connection_status="MANUAL",
+                        created_at=now_iso,
+                        updated_at=now_iso,
+                    )
+                    db.add(target_wallet)
+                    db.flush()
+                elif target_wallet is None:
+                    target_wallet = user_wallets[0]
+
+                cat_row = db.query(Category).filter(Category.category_name == mapped_cat).first()
+                if not cat_row and txn_type == 'OUTFLOW':
+                    cat_row = db.query(Category).filter(Category.category_name == "Chi tiêu khác").first()
+                elif not cat_row and txn_type == 'INFLOW':
+                    inc_cats = db.query(Category).filter(Category.type == "INCOME", Category.is_hidden == 0).all()
+                    cat_norm = remove_accents(category).lower()
+                    for ic in inc_cats:
+                        ic_norm = remove_accents(ic.category_name).lower()
+                        if any(tok in ic_norm for tok in cat_norm.split() if len(tok) >= 3):
+                            cat_row = ic
+                            break
+                    if not cat_row and inc_cats:
+                        cat_row = inc_cats[0]
+
+                txn_row = Transaction(
+                    id=f"TXN_{int(time.time()*1000000)}_{secrets.token_hex(2)}",
+                    wallet_id=target_wallet.id,
+                    category_id=cat_row.id if cat_row else None,
+                    timestamp=timestamp,
+                    type=txn_type,
+                    amount=int(amount),
+                    description=desc,
+                    source="MANUAL",
+                    reference_code=ref_code,
+                )
+                db.add(txn_row)
+
+                # Cập nhật số dư ví thực tế
+                if txn_type == 'OUTFLOW':
+                    target_wallet.current_balance = max(0, int(target_wallet.current_balance or 0) - int(amount))
+                else:
+                    target_wallet.current_balance = int(target_wallet.current_balance or 0) + int(amount)
+                target_wallet.updated_at = now_iso
+
+                # Cộng tiền lẻ Heo đất làm tròn nếu user đang bật round_up
+                if txn_type == 'OUTFLOW' and not is_transfer_tab:
+                    db_user_row = db.get(User, user['id'])
+                    if db_user_row and db_user_row.round_up_enabled:
+                        step = int(db_user_row.round_up_step or 10000)
+                        if step not in (10000, 50000):
+                            step = 10000
+                        rem = int(amount) % step
+                        if rem > 0:
+                            db_user_row.round_up_accumulated = int(db_user_row.round_up_accumulated or 0) + (step - rem)
+
+            refreshed = get_user_by_id(user['id'])
+            if refreshed:
+                session['user'] = _compact_session_user(sanitize_user(refreshed))
+                session.modified = True
             return redirect(url_for('transactions', added='1'))
 
     today_str = time.strftime('%Y-%m-%d')
-    return render_template('add_transaction.html', user=session['user'], today=today_str)
+    expense_categories = [
+        c['name'] for c in load_categories()
+        if not c.get('is_hidden', False) and str(c.get('type', 'EXPENSE')).upper() == 'EXPENSE'
+    ]
+    user_wallets = user.get('wallets', [])
+    return render_template(
+        'add_transaction.html',
+        user=user,
+        today=today_str,
+        wallets=user_wallets,
+        ocr_categories=expense_categories,
+        error=form_error,
+    )
 
 @app.route('/api/ai/categorize', methods=['POST'])
+@login_required
 def api_ai_categorize():
-    data = request.get_json() or {}
-    description = (data.get('description') or '').strip()
-    txn_type = (data.get('type') or 'OUTFLOW').strip().upper()
+    data = request.get_json(silent=True) or {}
+    description = str(data.get('description') or '').strip()
+    txn_type = str(data.get('type') or 'OUTFLOW').strip().upper()
+    if txn_type not in ('INFLOW', 'OUTFLOW', 'TRANSFER'):
+        txn_type = 'OUTFLOW'
 
     if not description:
         return jsonify({
@@ -1425,52 +1773,61 @@ def api_ai_categorize():
 
     raw_res = categorize_transaction(description, txn_type=txn_type)
     cat_name = raw_res.get("category", "")
-    bucket = raw_res.get("bucket", "WANTS")
+    bucket = "INCOME" if txn_type == "INFLOW" else raw_res.get("bucket", "WANTS")
     confidence = raw_res.get("confidence_score", 0.88)
 
     desc_ascii = remove_accents(description.upper())
 
-    # Trích xuất số tiền nhanh nếu người dùng gõ kèm số tiền (vd: 45k, 50k, 100k, 1tr, 25tr)
+    def _word_hit(words):
+        for w in words:
+            if re.search(r'(?<!\w)' + re.escape(w) + r'(?!\w)', desc_ascii):
+                return True
+        return False
+
+    # Trích xuất số tiền nhanh (vd: 45k, 1.500k -> 1,500,000, 1.5tr -> 1,500,000)
     suggested_amount = None
-    amt_match = re.search(r'(\d+[\.,]?\d*)\s*(k|nghin|ngan|tr|trieu|triệu|m)\b', desc_ascii, re.IGNORECASE)
+    amt_match = re.search(r'(?<!\d)(\d+(?:[.,]\d{3})+|\d+(?:[.,]\d{1,2})?)\s*(k|nghin|ngan|tr|trieu)\b', desc_ascii, re.IGNORECASE)
     if amt_match:
         try:
-            num_str = amt_match.group(1).replace(',', '.')
+            raw_num = amt_match.group(1)
             unit = amt_match.group(2).lower()
-            val = float(num_str)
-            if unit in ['k', 'nghin', 'ngan']:
-                suggested_amount = int(val * 1000)
-            elif unit in ['tr', 'trieu', 'triệu', 'm']:
-                suggested_amount = int(val * 1000000)
+            if re.fullmatch(r'\d+(?:[.,]\d{3})+', raw_num):
+                val = float(raw_num.replace('.', '').replace(',', ''))
+            else:
+                val = float(raw_num.replace(',', '.'))
+            if unit in ('k', 'nghin', 'ngan'):
+                suggested_amount = int(round(val * 1000))
+            elif unit in ('tr', 'trieu'):
+                suggested_amount = int(round(val * 1000000))
         except Exception:
             pass
 
-    # Map sang danh mục cụ thể của Form ghi chép
     mapped_category = "Khác"
     icon = "fa-ellipsis"
     emoji = "📦"
     explanation = "Phân tích ngữ nghĩa mô tả giao dịch"
 
     if txn_type == "INFLOW":
-        if any(w in desc_ascii for w in ["LUONG", "SALARY", "PAYROLL", "CONG TY"]):
+        bucket = "INCOME"
+        if _word_hit(["LUONG", "SALARY", "PAYROLL", "CONG TY"]):
             mapped_category = "Tiền lương"
             icon = "fa-briefcase"
             emoji = "💼"
             explanation = "Phát hiện thu nhập lương định kỳ từ doanh nghiệp"
             confidence = max(confidence, 0.98)
-        elif any(w in desc_ascii for w in ["THUONG", "BONUS", "HOA HONG", "THUONG TET"]):
+        elif _word_hit(["THUONG", "BONUS", "HOA HONG", "THUONG TET"]):
             mapped_category = "Tiền thưởng"
             icon = "fa-gift"
             emoji = "🎁"
             explanation = "Phát hiện khoản tiền thưởng hoặc thưởng KPI"
             confidence = max(confidence, 0.96)
-        elif any(w in desc_ascii for w in ["DAU TU", "LAI", "CHUNG KHOAN", "TIET KIEM", "CO TUC"]):
+        elif _word_hit(["DAU TU", "LAI SUAT", "TIEN LAI", "CHUNG KHOAN", "TIET KIEM", "CO TUC"]):
             mapped_category = "Đầu tư sinh lời"
             icon = "fa-chart-line"
             emoji = "📈"
             explanation = "Thu nhập thụ động từ tài sản hoặc đầu tư"
             confidence = max(confidence, 0.94)
-        elif any(w in desc_ascii for w in ["BAN DO", "THANH LY", "PASS", "DO CU"]):
+        elif _word_hit(["BAN DO", "THANH LY", "PASS", "DO CU"]):
             mapped_category = "Bán đồ cũ"
             icon = "fa-tags"
             emoji = "🏷️"
@@ -1483,44 +1840,49 @@ def api_ai_categorize():
             explanation = "Nguồn thu nhập ngoài giờ hoặc khác"
             confidence = max(confidence, 0.85)
     else:
-        # OUTFLOW
-        if any(w in desc_ascii for w in ["CA PHE", "COFFEE", "HIGHLANDS", "PHUC LONG", "THE COFFEE HOUSE", "TRA SUA", "STARBUCKS", "BAC XIU", "TOCON"]):
+        if raw_res.get("is_subscription"):
+            mapped_category = "Giải trí"
+            icon = "fa-film"
+            emoji = "🎬"
+            explanation = "Phát hiện dịch vụ số định kỳ (Subscription)"
+            confidence = max(confidence, 0.97)
+        elif _word_hit(["CA PHE", "COFFEE", "HIGHLANDS", "PHUC LONG", "THE COFFEE HOUSE", "TRA SUA", "STARBUCKS", "BAC XIU", "KATINAT"]):
             mapped_category = "Cà phê"
             icon = "fa-mug-saucer"
             emoji = "☕"
             explanation = "Phát hiện thương hiệu đồ uống & cà phê"
             confidence = max(confidence, 0.98)
-        elif any(w in desc_ascii for w in ["COM", "PHO", "BUN", "AN ", "LAU", "PIZZA", "NHA HANG", "GRABFOOD", "SHOPEEFOOD", "BAEMIN", "THUC PHAM", "CHO", "SIEU THI", "WINMART", "COOPMART"]):
+        elif _word_hit(["COM", "PHO", "BUN", "AN TRUA", "AN TOI", "AN SANG", "LAU", "PIZZA", "NHA HANG", "GRABFOOD", "SHOPEEFOOD", "BAEMIN", "THUC PHAM", "DI CHO", "SIEU THI", "WINMART", "COOPMART"]):
             mapped_category = "Ăn uống"
             icon = "fa-utensils"
             emoji = "🍜"
             explanation = "Phát hiện chi phí ăn uống, ăn trưa hoặc thực phẩm"
             confidence = max(confidence, 0.96)
-        elif any(w in desc_ascii for w in ["XANG", "PETROLIMEX", "GRAB", "BE ", "XANH SM", "TAXI", "GUI XE", "VE XE", "DI LAI", "TOLL", "BOT"]):
+        elif _word_hit(["XANG", "PETROLIMEX", "GRAB", "BE BIKE", "BE CAR", "XANH SM", "TAXI", "GUI XE", "VE XE", "DI LAI", "TOLL", "BOT"]):
             mapped_category = "Đi lại"
             icon = "fa-motorcycle"
             emoji = "🛵"
             explanation = "Phát hiện cước vận chuyển di chuyển hoặc nhiên liệu xe"
             confidence = max(confidence, 0.97)
-        elif any(w in desc_ascii for w in ["SHOPEE", "TIKTOK", "LAZADA", "MUA SAM", "QUAN AO", "GIAY", "MY PHAM", "TAI NGHE", "UNIQLO", "ZARA", "AO "]):
+        elif _word_hit(["SHOPEE", "TIKTOK", "LAZADA", "MUA SAM", "QUAN AO", "AO THUN", "AO KHOAC", "GIAY", "MY PHAM", "TAI NGHE", "UNIQLO", "ZARA"]):
             mapped_category = "Mua sắm"
             icon = "fa-bag-shopping"
             emoji = "🛍️"
             explanation = "Phát hiện đơn hàng TMĐT hoặc thời trang cá nhân"
             confidence = max(confidence, 0.95)
-        elif any(w in desc_ascii for w in ["DIEN", "EVN", "NUOC", "INTERNET", "VNPT", "VIETTEL", "FPT", "HOA DON", "TIEN NHA", "THUE NHA"]):
+        elif _word_hit(["TIEN DIEN", "DIEN LUC", "EVN", "TIEN NUOC", "NUOC SACH", "INTERNET", "VNPT", "VIETTEL", "FPT", "HOA DON", "TIEN NHA", "THUE NHA"]):
             mapped_category = "Hóa đơn sinh hoạt"
             icon = "fa-bolt"
             emoji = "💡"
             explanation = "Hóa đơn dịch vụ thiết yếu định kỳ gia đình"
             confidence = max(confidence, 0.99)
-        elif any(w in desc_ascii for w in ["XEM PHIM", "CGV", "LOTTE", "KARAOKE", "NETFLIX", "SPOTIFY", "GIAI TRI", "DU LICH", "GAME"]):
+        elif _word_hit(["XEM PHIM", "CGV", "LOTTE", "KARAOKE", "NETFLIX", "SPOTIFY", "GIAI TRI", "DU LICH", "GAME"]):
             mapped_category = "Giải trí"
             icon = "fa-film"
             emoji = "🎬"
             explanation = "Chi phí giải trí, phim ảnh hoặc thư giãn cuối tuần"
             confidence = max(confidence, 0.96)
-        elif any(w in desc_ascii for w in ["THUOC", "BENH VIEN", "KHAM", "PHARMACITY", "LONG CHAU", "BAC SI", "NHA THUOC", "Y TE", "SUC KHOE"]):
+        elif _word_hit(["THUOC", "BENH VIEN", "KHAM", "PHARMACITY", "LONG CHAU", "BAC SI", "NHA THUOC", "Y TE", "SUC KHOE"]):
             mapped_category = "Sức khỏe"
             icon = "fa-heart-pulse"
             emoji = "💊"
@@ -1575,11 +1937,14 @@ def api_ai_categorize():
     })
 
 # ==========================================================================
-# 5b2. OCR Receipt Scanner (Quét hóa đơn bằng AI Vision)
+# 5b2. OCR Receipt Scanner (Pipeline đa tầng: Gemini Vision + Tesseract OpenCV + OCR.space)
 # ==========================================================================
-# 5b2. OCR Receipt Scanner (Quét hóa đơn bằng Tesseract OCR - Local Offline)
-# ==========================================================================
-from modules.ocr import preprocess_image, scan_with_fallback, ReceiptProcessingError
+from modules.ocr import (
+    preprocess_image,
+    scan_with_fallback,
+    map_category_to_allowed,
+    ReceiptProcessingError,
+)
 from werkzeug.utils import secure_filename
 
 ALLOWED_EXTENSIONS = {'jpg', 'jpeg', 'png', 'webp'}
@@ -1587,6 +1952,42 @@ MAX_FILE_SIZE = 8 * 1024 * 1024  # 8MB
 
 def allowed_file(filename):
     return '.' in filename and filename.rsplit('.', 1)[1].lower() in ALLOWED_EXTENSIONS
+
+
+def _get_ocr_expense_categories():
+    """Lấy danh sách danh mục chi tiêu hợp lệ từ SQLite cho OCR."""
+    categories = load_categories()
+    expense_cats = [
+        c['name'] for c in categories
+        if not c.get('is_hidden', False) and str(c.get('type', 'EXPENSE')).upper() == 'EXPENSE'
+    ]
+    if expense_cats:
+        return expense_cats
+    return [c['name'] for c in categories if not c.get('is_hidden', False)]
+
+
+def _save_last_ocr_to_session(result, wallet='Tiền mặt', status='scanned_preview', ref_code=None):
+    payload = {
+        'merchant': result.get('merchant') or 'Không rõ',
+        'timestamp': str(result.get('timestamp') or time.strftime('%Y-%m-%d %H:%M'))[:16],
+        'wallet': wallet,
+        'total_amount': float(result.get('total_amount') or 0),
+        'items': [
+            {
+                'name': str(it.get('name') or 'Món hàng')[:60],
+                'amount': float(it.get('amount') or 0),
+                'category': str(it.get('category') or 'Chi tiêu khác'),
+            }
+            for it in (result.get('items') or [])[:10]
+        ],
+        'status': status,
+        'source': result.get('source', 'ai_ocr'),
+    }
+    if ref_code:
+        payload['reference_code'] = ref_code
+    session['last_ocr_receipt'] = payload
+    session.modified = True
+
 
 @app.route('/api/ocr/scan-receipt', methods=['POST'])
 @login_required
@@ -1596,88 +1997,79 @@ def api_ocr_scan_receipt():
     Chỉ quét và trả dữ liệu, KHÔNG lưu vào DB.
     """
     user = get_current_user() or session['user']
-    
-    # Kiểm tra file upload
+
     if 'receipt' not in request.files:
         return jsonify({
             "ok": False,
             "error": "Vui lòng chọn ảnh hóa đơn để quét!"
         }), 400
-    
+
     file = request.files['receipt']
-    
-    if file.filename == '':
+
+    if not file.filename:
         return jsonify({
             "ok": False,
             "error": "Chưa chọn file!"
         }), 400
-    
-    if not allowed_file(file.filename):
+
+    # Cho phép cả blob chụp từ canvas nếu mimetype là ảnh hợp lệ
+    mimetype = (file.mimetype or '').lower()
+    valid_mime = mimetype in ('image/jpeg', 'image/jpg', 'image/png', 'image/webp')
+    if not allowed_file(file.filename) and not valid_mime:
         return jsonify({
             "ok": False,
             "error": "Định dạng ảnh không hợp lệ! Chỉ chấp nhận: JPG, PNG, WEBP"
         }), 400
-    
-    # Kiểm tra dung lượng
-    file.seek(0, 2)  # Seek to end
+
+    file.seek(0, 2)
     file_size = file.tell()
-    file.seek(0)  # Reset
-    
+    file.seek(0)
+
+    if file_size == 0:
+        return jsonify({
+            "ok": False,
+            "error": "File ảnh rỗng!"
+        }), 400
+
     if file_size > MAX_FILE_SIZE:
         return jsonify({
             "ok": False,
             "error": f"File quá lớn! Tối đa {MAX_FILE_SIZE // (1024*1024)}MB"
         }), 400
-    
-    try:
-        # Chuẩn hóa ảnh - dùng EasyOCR local
-        image_bytes = preprocess_image(file)
-        
-        # Lấy danh sách rổ chi tiêu từ categories
-        from modules.ai_categorizer import load_categories
-        categories = load_categories()
-        category_names = [c['name'] for c in categories if not c.get('is_hidden', False)]
-        
-        # Quét hóa đơn bằng EasyOCR local (offline)
-        result = scan_with_fallback(image_bytes, category_names)
-        
-        # Lưu tóm tắt hóa đơn vừa quét vào session để Chatbot AI có thể phân tích ngay
-        session['last_ocr_receipt'] = {
-            'merchant': result.get('merchant') or 'Không rõ',
-            'timestamp': result.get('timestamp') or time.strftime('%Y-%m-%d %H:%M'),
-            'wallet': 'Tiền mặt',
-            'total_amount': float(result.get('total_amount') or 0),
-            'items': [
-                {
-                    'name': str(it.get('name') or 'Món hàng')[:60],
-                    'amount': float(it.get('amount') or 0),
-                    'category': str(it.get('category') or 'Khác'),
-                }
-                for it in (result.get('items') or [])[:10]
-            ],
-            'status': 'scanned_preview',
-            'source': result.get('source', 'easyocr_local'),
-        }
-        session.modified = True
 
-        # Log audit
+    try:
+        # Chuẩn hóa ảnh mức normalize (xoay EXIF + RGB + resize, tránh tăng contrast lặp 2 lần)
+        image_bytes = preprocess_image(file, mode='normalize')
+
+        category_names = _get_ocr_expense_categories()
+        result = scan_with_fallback(image_bytes, category_names)
+        ocr_source = result.get('source', 'ai_ocr')
+
+        _save_last_ocr_to_session(result, wallet='Tiền mặt', status='scanned_preview')
+
         log_action(
             actor=user.get('username', 'user'),
-            action="Quét hóa đơn EasyOCR",
-            target=result.get('merchant', 'Không rõ'),
+            action="Quét hóa đơn AI OCR",
+            target=result.get('merchant') or 'Không rõ',
             result="Success",
-            details=f"Source: {result.get('source')}, {len(result.get('items', []))} món, tổng {result.get('total_amount', 0):,}đ"
+            details=f"Engine: {ocr_source}, {len(result.get('items', []))} món, tổng {result.get('total_amount', 0):,}đ"
         )
-        
+
         return jsonify({
             "ok": True,
             "data": result,
             "warnings": result.get('warnings', []),
-            "source": result.get('source', 'easyocr_local')
+            "source": ocr_source
         })
-        
+
+    except ReceiptProcessingError as e:
+        app.logger.warning(f"Ảnh hóa đơn không hợp lệ: {str(e)}")
+        return jsonify({
+            "ok": False,
+            "error": str(e)
+        }), 400
     except Exception as e:
-        logger.error(f"Lỗi OCR: {str(e)}")
+        app.logger.error(f"Lỗi OCR: {str(e)}")
         return jsonify({
             "ok": False,
             "error": str(e)
@@ -1688,72 +2080,73 @@ def api_ocr_scan_receipt():
 @login_required
 def api_ocr_camera_capture():
     """
-    API nhận ảnh từ camera (base64 format) và quét.
+    API nhận ảnh từ camera (base64 format) và quét bằng pipeline OCR đa tầng.
     """
     user = get_current_user() or session['user']
-    data = request.get_json() or {}
-    
-    image_base64 = data.get('image', '')
-    
+    data = request.get_json(silent=True) or {}
+
+    image_base64 = (data.get('image') or '').strip()
     if not image_base64:
         return jsonify({
             "ok": False,
-            "error": "Không có dữ liệu ảnh"
+            "error": "Không có dữ liệu ảnh từ camera!"
         }), 400
-    
+
+    # Chặn sớm payload quá lớn (~11MB base64 tương đương ~8MB ảnh nhị phân)
+    if len(image_base64) > int(MAX_FILE_SIZE * 1.4):
+        return jsonify({
+            "ok": False,
+            "error": f"Ảnh chụp quá lớn! Tối đa {MAX_FILE_SIZE // (1024*1024)}MB"
+        }), 400
+
+    import base64
+    import binascii
     try:
-        import base64
-        # Decode base64
-        image_data = base64.b64decode(image_base64.split(',')[-1])
-        
-        from modules.ai_categorizer import load_categories
-        
-        # Chuẩn hóa ảnh - dùng EasyOCR
-        image_bytes = preprocess_image(image_data)
-        
-        # Lấy categories
-        categories = load_categories()
-        category_names = [c['name'] for c in categories if not c.get('is_hidden', False)]
-        
-        # Quét bằng EasyOCR
+        raw_b64 = image_base64.split(',', 1)[-1].strip()
+        image_data = base64.b64decode(raw_b64, validate=True)
+    except (binascii.Error, ValueError):
+        return jsonify({
+            "ok": False,
+            "error": "Dữ liệu ảnh Base64 không hợp lệ!"
+        }), 400
+
+    if not image_data or len(image_data) > MAX_FILE_SIZE:
+        return jsonify({
+            "ok": False,
+            "error": f"Dung lượng ảnh không hợp lệ (tối đa {MAX_FILE_SIZE // (1024*1024)}MB)"
+        }), 400
+
+    try:
+        image_bytes = preprocess_image(image_data, mode='normalize')
+        category_names = _get_ocr_expense_categories()
         result = scan_with_fallback(image_bytes, category_names)
-        
-        # Lưu tóm tắt hóa đơn vừa chụp camera vào session để Chatbot AI có thể phân tích ngay
-        session['last_ocr_receipt'] = {
-            'merchant': result.get('merchant') or 'Không rõ',
-            'timestamp': result.get('timestamp') or time.strftime('%Y-%m-%d %H:%M'),
-            'wallet': 'Tiền mặt',
-            'total_amount': float(result.get('total_amount') or 0),
-            'items': [
-                {
-                    'name': str(it.get('name') or 'Món hàng')[:60],
-                    'amount': float(it.get('amount') or 0),
-                    'category': str(it.get('category') or 'Khác'),
-                }
-                for it in (result.get('items') or [])[:10]
-            ],
-            'status': 'scanned_preview',
-            'source': result.get('source', 'easyocr_local'),
-        }
-        session.modified = True
+        ocr_source = result.get('source', 'ai_ocr')
+
+        _save_last_ocr_to_session(result, wallet='Tiền mặt', status='scanned_preview')
 
         log_action(
             actor=user.get('username', 'user'),
-            action="Quét hóa đơn từ camera (EasyOCR)",
-            target=result.get('merchant', 'Không rõ'),
+            action="Quét hóa đơn từ camera (AI OCR)",
+            target=result.get('merchant') or 'Không rõ',
             result="Success",
-            details=f"{len(result.get('items', []))} món, tổng {result.get('total_amount', 0):,}đ"
+            details=f"Engine: {ocr_source}, {len(result.get('items', []))} món, tổng {result.get('total_amount', 0):,}đ"
         )
-        
+
         return jsonify({
             "ok": True,
             "data": result,
             "warnings": result.get('warnings', []),
-            "source": result.get('source', 'easyocr_local')
+            "source": ocr_source
         })
-        
+
+    except ReceiptProcessingError as e:
+        app.logger.warning(f"Ảnh camera không hợp lệ: {str(e)}")
+        return jsonify({
+            "ok": False,
+            "error": str(e)
+        }), 400
     except Exception as e:
-        logger.error(f"Lỗi camera capture: {str(e)}")
+        app.logger.error(f"Lỗi camera capture: {str(e)}")
         return jsonify({
             "ok": False,
             "error": str(e)
@@ -1765,124 +2158,214 @@ def api_ocr_camera_capture():
 def api_ocr_confirm_receipt():
     """
     API lưu hóa đơn đã được người dùng xác nhận/sửa.
-    Tạo nhiều giao dịch (1 món = 1 transaction) và trừ ví.
+    Ghi nguyên tử (ACID) vào SQLite: tạo giao dịch cho từng món (mã ref duy nhất),
+    gán đúng category_id, trừ số dư ví được chọn và ghi audit log.
     """
     user = get_current_user() or session['user']
-    data = request.get_json() or {}
-    
-    # Validate dữ liệu
-    merchant = (data.get('merchant') or 'Không rõ').strip()
+    user_id = user['id']
+    data = request.get_json(silent=True) or {}
+
+    merchant = (data.get('merchant') or 'Không rõ').strip()[:80]
     timestamp_str = (data.get('timestamp') or '').strip()
     items = data.get('items', [])
-    wallet = (data.get('wallet') or 'Tiền mặt').strip()
-    
-    if not items:
+    wallet_name_req = (data.get('wallet') or 'Tiền mặt').strip()
+    wallet_id_req = (data.get('wallet_id') or '').strip()
+
+    if not items or not isinstance(items, list):
         return jsonify({
             "success": False,
             "message": "Phải có ít nhất 1 món trong hóa đơn!"
         }), 400
-    
+
     # Parse timestamp
     if timestamp_str:
         try:
-            txn_datetime = datetime.fromisoformat(timestamp_str)
+            txn_datetime = datetime.fromisoformat(timestamp_str.replace('Z', '+00:00')).replace(tzinfo=None)
             txn_timestamp = txn_datetime.strftime('%Y-%m-%d %H:%M:%S')
         except Exception:
             txn_timestamp = time.strftime('%Y-%m-%d %H:%M:%S')
     else:
         txn_timestamp = time.strftime('%Y-%m-%d %H:%M:%S')
-    
-    # Reference code chung cho cả hóa đơn
-    ref_code = f"OCR.{int(time.time())}"
-    
+
+    # Load danh mục hợp lệ 1 lần duy nhất
+    valid_categories = _get_ocr_expense_categories()
+
     # Validate từng món
     valid_items = []
     total_amount = 0
-    
     for item in items:
+        if not isinstance(item, dict):
+            continue
         try:
-            name = str(item.get('name', 'Không rõ')).strip()
-            amount = int(float(item.get('amount', 0)))
-            category = str(item.get('category', 'Khác')).strip()
-            
+            name = str(item.get('name') or 'Không rõ').strip()[:80]
+            qty = max(1, int(float(item.get('quantity') or 1)))
+            unit_price = max(0, int(float(item.get('unit_price') or 0)))
+            amount = int(float(item.get('amount') or 0))
+            if amount <= 0 and unit_price > 0:
+                amount = unit_price * qty
             if amount <= 0:
                 continue
-            
-            # Load categories để kiểm tra category có hợp lệ
-            from modules.ai_categorizer import load_categories
-            all_cats = load_categories()
-            valid_categories = [c['name'] for c in all_cats if not c.get('is_hidden', False)]
-            
-            if category not in valid_categories:
-                category = 'Khác'
-            
+
+            raw_cat = str(item.get('category') or 'Chi tiêu khác').strip()
+            mapped_cat = map_category_to_allowed(raw_cat, valid_categories)
+
             valid_items.append({
                 'name': name,
+                'quantity': qty,
+                'unit_price': unit_price or (amount // qty),
                 'amount': amount,
-                'category': category
+                'category': mapped_cat,
             })
             total_amount += amount
-            
         except Exception as e:
-            logger.warning(f"Bỏ qua item không hợp lệ: {e}")
+            app.logger.warning(f"Bỏ qua item không hợp lệ: {e}")
             continue
-    
+
     if not valid_items:
         return jsonify({
             "success": False,
             "message": "Không có món hợp lệ nào để lưu!"
         }), 400
-    
-    # Tạo giao dịch cho từng món
-    new_transactions = []
-    
-    for item in valid_items:
-        txn = {
-            "id": f"TXN_{int(time.time()*1000000)}_{len(new_transactions)}",
-            "timestamp": txn_timestamp,
-            "bank": wallet,
-            "account_number": "VÍ CÁ NHÂN",
-            "type": "OUTFLOW",
-            "amount": item['amount'],
-            "description": f"[OCR-{merchant}] {item['name']}",
-            "category": item['category'],
-            "reference_code": ref_code,
-            "source": "OCR"
-        }
-        new_transactions.append(txn)
-    
-    # Lưu vào DB (thêm vào đầu list)
-    current_txns = user.get('custom_transactions', [])
-    updated_txns = new_transactions + current_txns
-    
-    updated_user = update_user_field(user['id'], 'custom_transactions', updated_txns)
-    session['user'] = updated_user
-    session['last_ocr_receipt'] = {
-        'merchant': merchant,
-        'timestamp': txn_timestamp[:16],
-        'wallet': wallet,
-        'total_amount': float(total_amount),
-        'items': valid_items[:10],
-        'status': 'saved',
-        'reference_code': ref_code,
-    }
-    session.modified = True
-    
-    # Log audit
-    log_action(
-        actor=user.get('username', 'user'),
-        action="Lưu hóa đơn OCR",
-        target=f"{merchant} - {ref_code}",
-        result="Success",
-        details=f"{len(valid_items)} món, tổng {total_amount:,}đ từ ví {wallet}"
+
+    # Mã hóa đơn chung; từng món dùng hậu tố .1, .2... để không vi phạm UNIQUE(wallet_id, reference_code)
+    receipt_ref = f"OCR.{int(time.time())}.{secrets.token_hex(2)}"
+    now_iso = datetime.now().isoformat(timespec="seconds")
+
+    try:
+        with session_scope() as db:
+            db.execute(text("BEGIN IMMEDIATE"))
+
+            user_wallets = db.query(Wallet).filter(
+                Wallet.user_id == user_id,
+                Wallet.connection_status != "ARCHIVED",
+            ).all()
+
+            target_wallet = None
+            if wallet_id_req:
+                target_wallet = next((w for w in user_wallets if w.id == wallet_id_req), None)
+
+            req_norm = remove_accents(wallet_name_req).lower()
+            if target_wallet is None and req_norm:
+                # 1. Khớp chính xác tên ví
+                target_wallet = next(
+                    (w for w in user_wallets if remove_accents(w.wallet_name).lower() == req_norm),
+                    None,
+                )
+            if target_wallet is None and req_norm:
+                # 2. Khớp theo tiền tố / chứa tên ngân hàng (vd "Vietcombank" -> "Vietcombank · 5938")
+                target_wallet = next(
+                    (w for w in user_wallets
+                     if req_norm in remove_accents(w.wallet_name).lower()
+                     or (w.wallet_type == "CASH" and ("tien mat" in req_norm or "cash" in req_norm))),
+                    None,
+                )
+
+            # Nếu người dùng chọn Ví Tiền mặt nhưng chưa có ví CASH trong DB -> tạo Ví Tiền mặt riêng
+            if target_wallet is None and ("tien mat" in req_norm or "cash" in req_norm or not user_wallets):
+                target_wallet = Wallet(
+                    id=f"wallet_cash_{uuid.uuid4().hex[:10]}",
+                    user_id=user_id,
+                    wallet_name="Ví Tiền mặt",
+                    wallet_type="CASH",
+                    initial_balance=0,
+                    current_balance=0,
+                    currency="VND",
+                    connection_status="MANUAL",
+                    created_at=now_iso,
+                    updated_at=now_iso,
+                )
+                db.add(target_wallet)
+                db.flush()
+            elif target_wallet is None:
+                target_wallet = user_wallets[0]
+
+            # Map tên danh mục -> Category.id trong DB
+            cat_rows = db.query(Category).all()
+            cat_by_name = {c.category_name: c.id for c in cat_rows}
+            fallback_cat_id = cat_by_name.get("Chi tiêu khác")
+
+            # Tạo các bản ghi giao dịch chuẩn ACID
+            for idx, item in enumerate(valid_items, start=1):
+                item_ref = f"{receipt_ref}.{idx}" if len(valid_items) > 1 else receipt_ref
+                cat_id = cat_by_name.get(item['category']) or fallback_cat_id
+                txn_row = Transaction(
+                    id=f"TXN_{int(time.time()*1000000)}_{idx}_{secrets.token_hex(2)}",
+                    wallet_id=target_wallet.id,
+                    category_id=cat_id,
+                    timestamp=txn_timestamp,
+                    type="OUTFLOW",
+                    amount=int(item['amount']),
+                    description=f"[OCR-{merchant}] {item['name']}",
+                    source="OCR",
+                    reference_code=item_ref,
+                    receipt_meta_json=json.dumps({
+                        "receipt_ref": receipt_ref,
+                        "merchant": merchant,
+                        "quantity": item['quantity'],
+                        "unit_price": item['unit_price'],
+                        "category": item['category'],
+                    }, ensure_ascii=False),
+                )
+                db.add(txn_row)
+
+            # Trừ số dư ví được chọn (đảm bảo không âm theo CheckConstraint current_balance >= 0)
+            old_balance = int(target_wallet.current_balance or 0)
+            new_balance = max(0, old_balance - int(total_amount))
+            target_wallet.current_balance = new_balance
+            target_wallet.updated_at = now_iso
+
+            wallet_display = target_wallet.wallet_name
+            wallet_id_saved = target_wallet.id
+
+            # Ghi AuditLog nguyên tử trong cùng transaction
+            db.add(AuditLog(
+                id=f"AUD_{uuid.uuid4().hex[:16]}",
+                timestamp=now_iso,
+                actor_name=user.get('username', 'user'),
+                action="Lưu hóa đơn OCR",
+                target=f"{merchant} - {receipt_ref}",
+                result="Success",
+                details=(
+                    f"{len(valid_items)} món, tổng {total_amount:,}đ từ ví {wallet_display} "
+                    f"(số dư: {old_balance:,}đ → {new_balance:,}đ)"
+                ),
+            ))
+
+    except Exception as e:
+        app.logger.exception("Lỗi lưu hóa đơn OCR vào SQLite")
+        return jsonify({
+            "success": False,
+            "message": f"Không thể lưu hóa đơn vào cơ sở dữ liệu: {str(e)}"
+        }), 500
+
+    # Cập nhật session gọn nhẹ & đồng bộ cho Chatbot / Dashboard
+    refreshed_user = get_user_by_id(user_id)
+    if refreshed_user:
+        session['user'] = _compact_session_user(sanitize_user(refreshed_user))
+        session.pop('user_wallets', None)
+
+    _save_last_ocr_to_session(
+        {
+            'merchant': merchant,
+            'timestamp': txn_timestamp[:16],
+            'total_amount': float(total_amount),
+            'items': valid_items[:10],
+            'source': 'ocr_saved',
+        },
+        wallet=wallet_display,
+        status='saved',
+        ref_code=receipt_ref,
     )
-    
+
     return jsonify({
         "success": True,
-        "message": f"Đã lưu thành công {len(valid_items)} món từ hóa đơn {merchant}!",
+        "message": f"Đã lưu thành công {len(valid_items)} món từ hóa đơn {merchant} và trừ ví {wallet_display}!",
         "total_amount": total_amount,
-        "transaction_count": len(new_transactions),
-        "reference_code": ref_code
+        "transaction_count": len(valid_items),
+        "reference_code": receipt_ref,
+        "wallet_id": wallet_id_saved,
+        "wallet_name": wallet_display,
+        "wallet_balance": new_balance,
     })
 
 
@@ -1894,7 +2377,7 @@ def api_ocr_confirm_receipt():
 def wallets():
     user = get_current_user() or session['user']
     enriched_txns, health_data = get_financial_data()
-    server_wallets = user.get('wallets', [])
+    server_wallets = _mask_wallets_by_consent(user)
     providers = get_available_banks(user_consents=user.get('consents', []))
     return render_template('wallets.html',
         user=user,
@@ -1906,9 +2389,10 @@ def wallets():
 # ==========================================================================
 # 5d. Budgets (Ngân sách chi tiêu)
 # ==========================================================================
-@app.route('/budgets', methods=['GET', 'POST'])
+@app.route('/budgets', methods=['GET'])
 @login_required
 def budgets():
+    import calendar
     user = get_current_user() or session['user']
     session.pop('custom_budget_limits', None)
     enriched_txns, health_data = get_financial_data()
@@ -1945,17 +2429,35 @@ def budgets():
             "bg": style['bg']
         })
 
-    # Tổng ngân sách phân bổ tháng 10 theo thu nhập và tỷ lệ tự chia của người dùng
+    all_expense_categories = [
+        c['name'] for c in load_categories()
+        if not c.get('is_hidden', False) and str(c.get('type', 'EXPENSE')).upper() == 'EXPENSE'
+    ]
+    latest_ts = enriched_txns[0].get('timestamp', '') if enriched_txns else ''
+    if len(latest_ts) >= 7:
+        current_month_label = f"{latest_ts[5:7]}/{latest_ts[0:4]}"
+        try:
+            y, m = int(latest_ts[0:4]), int(latest_ts[5:7])
+            day_cur = int(latest_ts[8:10]) if len(latest_ts) >= 10 else 1
+            days_left = max(0, calendar.monthrange(y, m)[1] - day_cur)
+        except Exception:
+            days_left = 5
+    else:
+        now_d = datetime.now()
+        current_month_label = now_d.strftime("%m/%Y")
+        days_left = max(0, calendar.monthrange(now_d.year, now_d.month)[1] - now_d.day)
+
     total_limit = health_data.get('income', user.get('monthly_income', 18000000))
     total_spent = health_data.get('total_expense', 0)
     percent_spent = round((total_spent / total_limit) * 100, 1) if total_limit > 0 else 0
     category_limit_sum = sum(b['limit'] for b in budgets_list)
-    days_left = 5
 
     return render_template('budgets.html',
         user=user,
         health=health_data,
         budgets=budgets_list,
+        all_expense_categories=all_expense_categories,
+        current_month_label=current_month_label,
         total_spent=total_spent,
         total_limit=total_limit,
         percent_spent=percent_spent,
@@ -1966,22 +2468,23 @@ def budgets():
 @app.route('/api/budgets/update', methods=['POST'])
 @login_required
 def api_update_budget():
-    data = request.get_json() or {}
-    category = (data.get('category') or '').strip()
-    new_limit = data.get('limit')
-    try:
-        new_limit = int(float(new_limit))
-        if new_limit <= 0:
-            raise ValueError
-    except (ValueError, TypeError):
-        return jsonify({"success": False, "message": "Số tiền hạn mức không hợp lệ!"}), 400
+    data = request.get_json(silent=True) or {}
+    category = str(data.get('category') or '').strip()
+    new_limit = _parse_vnd_amount(data.get('limit'))
+    if not category:
+        return jsonify({"success": False, "message": "Vui lòng chọn danh mục hợp lệ!"}), 400
+    if new_limit is None or new_limit <= 0:
+        return jsonify({"success": False, "message": "Số tiền hạn mức phải lớn hơn 0!"}), 400
+
+    valid_cat_names = {c['name'] for c in load_categories()}
+    if category not in valid_cat_names:
+        return jsonify({"success": False, "message": f"Danh mục '{category}' không tồn tại trong hệ thống!"}), 400
 
     user = get_current_user() or session['user']
     current_budgets = dict(user.get('category_budgets') or user.get('category_limits') or {})
     current_budgets[category] = new_limit
-    update_user_field(user['id'], 'category_limits', current_budgets)
     updated_user = update_user_field(user['id'], 'category_budgets', current_budgets)
-    session['user'] = sanitize_user(updated_user) if updated_user else user
+    session['user'] = _compact_session_user(updated_user) if updated_user else session['user']
     session.pop('custom_budget_limits', None)
     session.modified = True
 
@@ -1995,58 +2498,77 @@ def api_update_budget():
     return jsonify({"success": True, "message": f"Đã cập nhật hạn mức danh mục '{category}' thành {new_limit:,.0f}đ!"})
 
 # ==========================================================================
-# 5e. Notifications (Thông báo)
+# 5e. Notifications (Thông báo động theo dữ liệu thực của từng người dùng)
 # ==========================================================================
 @app.route('/notifications')
 @login_required
 def notifications():
     user = get_current_user() or session['user']
-    notifications_data = [
-        {
-            "id": 1,
-            "type": "alert",
-            "icon": "fa-triangle-exclamation",
-            "color": "#EF4444",
-            "bg": "rgba(239, 68, 68, 0.12)",
-            "title": "Cảnh báo vượt ngân sách (Đỏ)",
-            "body": "Danh mục 'Mua sắm cá nhân' đã chi 2.270.000đ / 1.500.000đ (đạt 151,3% hạn mức, vượt trần 770.000đ từ 05 đơn hàng đêm).",
-            "time": "10 phút trước",
-            "unread": True
-        },
-        {
-            "id": 2,
-            "type": "reminder",
-            "icon": "fa-gauge-high",
-            "color": "#F59E0B",
-            "bg": "rgba(245, 158, 11, 0.12)",
-            "title": "Cảnh báo sắp chạm trần (Vàng)",
-            "body": "Danh mục 'Nhà ở & Hóa đơn tiện ích' đã đạt 97,0% hạn mức tháng 10 (4.850.000đ / 5.000.000đ, còn lại 150.000đ).",
-            "time": "2 giờ trước",
-            "unread": True
-        },
-        {
-            "id": 3,
+    enriched_txns, health_data = get_financial_data()
+    notifications_data = []
+    nid = 1
+
+    for b in health_data.get('category_budgets', []):
+        if b.get('status') == 'danger':
+            notifications_data.append({
+                "id": nid,
+                "type": "alert",
+                "icon": "fa-triangle-exclamation",
+                "color": "#EF4444",
+                "bg": "rgba(239, 68, 68, 0.12)",
+                "title": "Cảnh báo vượt ngân sách (Đỏ)",
+                "body": f"Danh mục '{b['category']}' đã chi {b['spent']:,.0f}đ / {b['limit']:,.0f}đ (đạt {b['percentage']:.1f}% hạn mức, vượt trần {b['overspent']:,.0f}đ).",
+                "time": "Mới cập nhật",
+                "unread": True
+            })
+            nid += 1
+        elif b.get('status') == 'warning':
+            notifications_data.append({
+                "id": nid,
+                "type": "reminder",
+                "icon": "fa-gauge-high",
+                "color": "#F59E0B",
+                "bg": "rgba(245, 158, 11, 0.12)",
+                "title": "Cảnh báo sắp chạm trần (Vàng)",
+                "body": f"Danh mục '{b['category']}' đã đạt {b['percentage']:.1f}% hạn mức ({b['spent']:,.0f}đ / {b['limit']:,.0f}đ, còn lại {b['remaining']:,.0f}đ).",
+                "time": "Mới cập nhật",
+                "unread": True
+            })
+            nid += 1
+
+    latest_inflow = next((t for t in enriched_txns if t.get('type') == 'INFLOW'), None)
+    if latest_inflow:
+        notifications_data.append({
+            "id": nid,
             "type": "inflow",
             "icon": "fa-circle-arrow-down",
             "color": "#10B981",
             "bg": "rgba(16, 185, 129, 0.12)",
-            "title": "Biến động số dư +18.000.000đ",
-            "body": "Tài khoản Vietcombank (•••• 5938) nhận lương tháng 10/2026 từ CÔNG TY CP CÔNG NGHỆ ABC.",
-            "time": "05/10/2026, 09:15",
+            "title": f"Biến động số dư +{float(latest_inflow.get('amount') or 0):,.0f}đ",
+            "body": f"Tài khoản {latest_inflow.get('bank', 'Ngân hàng')} nhận tiền: {latest_inflow.get('description', '')}.",
+            "time": str(latest_inflow.get('timestamp') or '')[:16],
             "unread": False
-        },
-        {
-            "id": 4,
+        })
+        nid += 1
+
+    goals_info = health_data.get('savings_goals') or []
+    ru = health_data.get('round_up') or {}
+    if goals_info or ru.get('monthly_round_up_total', 0) > 0:
+        g0 = goals_info[0] if goals_info else None
+        g_txt = f"Mục tiêu '{g0['name']}' đạt {g0.get('percentage', 0):.1f}% ({g0.get('current_amount', 0):,.0f}đ / {g0.get('target_amount', 0):,.0f}đ). " if g0 else ""
+        ru_txt = f"Heo đất làm tròn {ru.get('transactions_count', 0)} giao dịch đã gom {ru.get('monthly_round_up_total', 0):,.0f}đ tiền lẻ!"
+        notifications_data.append({
+            "id": nid,
             "type": "goal",
             "icon": "fa-bullseye",
             "color": "#E8632A",
             "bg": "rgba(232, 99, 42, 0.12)",
             "title": "Tiến độ mục tiêu & Heo đất làm tròn",
-            "body": "Mục tiêu 'Quỹ khẩn cấp 3 tháng' đạt 42,5% (8.500.000đ / 20.000.000đ). Heo đất làm tròn 07 giao dịch đã thu gom 31.000đ tiền lẻ!",
-            "time": "26/10/2026, 08:30",
+            "body": (g_txt + ru_txt).strip(),
+            "time": "Hôm nay",
             "unread": False
-        }
-    ]
+        })
+
     return render_template('notifications.html', user=user, notifications=notifications_data)
 
 # ==========================================================================
@@ -2064,10 +2586,13 @@ def reports():
 @login_required
 def analytics():
     enriched_txns, health_data = get_financial_data()
+    latest_ts = enriched_txns[0].get('timestamp', '') if enriched_txns else ''
+    current_month_label = f"Tháng {latest_ts[5:7]}/{latest_ts[0:4]}" if len(latest_ts) >= 7 else f"Tháng {datetime.now().strftime('%m/%Y')}"
     return render_template('analytics.html',
-        user=session['user'],
+        user=get_current_user() or session['user'],
         transactions=enriched_txns,
-        health=health_data
+        health=health_data,
+        current_month_label=current_month_label,
     )
 # ==========================================================================
 # CREDIT SCORING & WHAT-IF LOAN  (TECH-09)
@@ -2178,6 +2703,32 @@ def api_credit_cards():
         "grade_after": after['grade'],
         "dti_after": after['dti_ratio'],
     })
+
+
+@app.route('/api/credit/cards/<card_id>', methods=['DELETE'])
+@login_required
+def api_delete_credit_card(card_id):
+    """Đóng/xóa thẻ tín dụng hoặc khoản trả góp thuộc chính người dùng."""
+    user = get_current_user() or session['user']
+    with session_scope() as db:
+        acc = db.query(CreditAccount).filter(
+            CreditAccount.id == str(card_id),
+            CreditAccount.user_id == user['id'],
+            CreditAccount.status == "ACTIVE",
+        ).first()
+        if acc is None:
+            return jsonify({"success": False, "message": "Không tìm thấy thẻ cần xóa."}), 404
+        card_name = acc.account_name
+        acc.status = "CLOSED"
+
+    log_action(
+        actor=user['username'],
+        action="Xóa/Đóng thẻ tín dụng",
+        target=card_name,
+        result="Success",
+        details=f"Đã đóng tài khoản tín dụng {card_name} ({card_id})",
+    )
+    return jsonify({"success": True, "message": f"Đã đóng thẻ '{card_name}' thành công!"})
 
 
 @app.route('/api/credit/simulate', methods=['POST'])
@@ -2333,14 +2884,14 @@ def api_pis_create():
             }), 403
 
         # 9. Tính số tiền tiết kiệm
+        source_txn_id = None
         if method == "auto_save":
-
-            amount = calculate_auto_save(
-                user.monthly_income
-            )
+            try:
+                amount = calculate_auto_save(user.monthly_income)
+            except (ValueError, TypeError) as exc:
+                return jsonify({"success": False, "message": str(exc)}), 400
 
         elif method == "round_up":
-
             latest_transaction = db.query(Transaction).filter(
                 Transaction.wallet_id == wallet.id,
                 Transaction.type == "OUTFLOW",
@@ -2355,10 +2906,24 @@ def api_pis_create():
                     "message": "Chưa có giao dịch chi tiêu."
                 }), 400
 
-            amount = calculate_round_up(
-                latest_transaction.amount,
-                user.round_up_step or 10000
-            )
+            # Chặn làm tròn lặp lại trên cùng 1 giao dịch đã làm tròn trước đó
+            already_rounded = db.query(Transaction).filter(
+                Transaction.wallet_id == wallet.id,
+                Transaction.source == "PIS_SAVINGS",
+                Transaction.description.like(f"%[RU:{latest_transaction.id}]%"),
+            ).first()
+            if already_rounded:
+                return jsonify({
+                    "success": False,
+                    "message": "Giao dịch gần nhất đã được trích tiền lẻ làm tròn trước đó!"
+                }), 400
+
+            source_txn_id = latest_transaction.id
+            step = user.round_up_step if user.round_up_step in (10000, 50000) else 10000
+            try:
+                amount = calculate_round_up(latest_transaction.amount, step)
+            except (ValueError, TypeError) as exc:
+                return jsonify({"success": False, "message": str(exc)}), 400
 
         else:
             return jsonify({
@@ -2386,25 +2951,31 @@ def api_pis_create():
         # 13. Sinh SmartOTP 6 số
         otp = f"{secrets.randbelow(1000000):06d}"
 
-        # 14. Lưu lệnh chờ xác thực
-        PIS_PENDING_PAYMENTS[payment_id] = {
-            "user_id": user_id,
-            "wallet_id": wallet_id,
-            "goal_id": goal_id,
-            "method": method,
-            "amount": amount,
-            "otp": otp,
-            "created_at": time.time(),
-            "attempts": 0,
-            "status": "PENDING"
-        }
+        # 14. Lưu lệnh chờ xác thực (có khóa luồng & tự dọn lệnh quá hạn)
+        now_ts = time.time()
+        with PIS_PAYMENT_LOCK:
+            for k in list(PIS_PENDING_PAYMENTS.keys()):
+                if now_ts - PIS_PENDING_PAYMENTS[k].get("created_at", 0) > OTP_EXPIRE_SECONDS * 2:
+                    PIS_PENDING_PAYMENTS.pop(k, None)
+            PIS_PENDING_PAYMENTS[payment_id] = {
+                "user_id": user_id,
+                "wallet_id": wallet_id,
+                "goal_id": goal_id,
+                "method": method,
+                "source_txn_id": source_txn_id,
+                "amount": amount,
+                "otp": otp,
+                "created_at": now_ts,
+                "attempts": 0,
+                "status": "PENDING"
+            }
 
-        # Hiển thị OTP trong Terminal để demo Sandbox
-        if app.debug:
+        sandbox_mode = bool(load_system_settings().get("open_banking_sandbox", True))
+        if app.debug or sandbox_mode:
             print(f"[PIS SANDBOX] SmartOTP: {otp}")
 
         # 15. Trả kết quả về giao diện
-        return jsonify({
+        resp_payload = {
             "success": True,
             "payment_id": payment_id,
             "amount": amount,
@@ -2412,7 +2983,10 @@ def api_pis_create():
             "goal_name": goal.goal_name,
             "expires_in": OTP_EXPIRE_SECONDS,
             "message": "Vui lòng xác thực SmartOTP."
-        })
+        }
+        if sandbox_mode:
+            resp_payload["sandbox_otp_hint"] = otp
+        return jsonify(resp_payload)
 
 @app.route('/api/pis/confirm', methods=['POST'])
 def api_pis_confirm():
@@ -2600,20 +3174,22 @@ def api_pis_confirm():
                 # 12. Cộng tiền vào hũ mục tiêu
                 goal.current_amount += amount
 
-                timestamp = datetime.now().isoformat(
-                    timespec="seconds"
-                )
+                timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
-                wallet.updated_at = timestamp
+                wallet.updated_at = datetime.now().isoformat(timespec="seconds")
+
+                sav_cat = db.query(Category).filter(Category.category_name == "Tiết kiệm & Tích sản").first()
+                ru_tag = f" [RU:{payment['source_txn_id']}]" if payment.get("source_txn_id") else ""
 
                 # 13. Ghi bảng transactions
                 transaction = Transaction(
                     id=f"PIS_{payment_id}",
                     wallet_id=wallet.id,
+                    category_id=sav_cat.id if sav_cat else None,
                     timestamp=timestamp,
                     type="OUTFLOW",
                     amount=amount,
-                    description=f"Auto-Save vào hũ {goal.goal_name}",
+                    description=f"Auto-Save vào hũ {goal.goal_name}{ru_tag}",
                     source="PIS_SAVINGS",
                     reference_code=payment_id
                 )
@@ -2633,7 +3209,7 @@ def api_pis_confirm():
                         f"Tiết kiệm {amount:,}đ "
                         f"vào hũ {goal.goal_name}"
                     ),
-                    ip=request.remote_addr,
+                    ip=request.remote_addr or "127.0.0.1",
                     timestamp=timestamp
                 )
 
@@ -2642,9 +3218,14 @@ def api_pis_confirm():
                 new_balance = wallet.current_balance
                 new_goal_amount = goal.current_amount
 
-            # 15. Đánh dấu lệnh hoàn thành sau khi SQL commit
+            # 15. Đánh dấu lệnh hoàn thành sau khi SQL commit & làm mới session
             payment["status"] = "SUCCESS"
             payment.pop("otp", None)
+            refreshed = get_user_by_id(user_id)
+            if refreshed:
+                session['user'] = _compact_session_user(sanitize_user(refreshed))
+                session['user_wallets'] = refreshed.get('wallets', [])
+                session.modified = True
 
             return jsonify({
                 "success": True,
@@ -2669,23 +3250,16 @@ def api_pis_confirm():
 def goals():
     user = get_current_user() or session['user']
     _, health_data = get_financial_data()
-    savings_goals = user.get('savings_goals') or []
-    if not savings_goals:
-        savings_goals = [
-            {"id": "G_1", "name": "Quỹ khẩn cấp 3 tháng", "icon": "shield-halved", "target": 54000000, "target_amount": 54000000, "current": 18000000, "current_amount": 18000000, "color": "#10b981", "deadline": "2026-12", "ai_forecast": "Tiến độ đạt 33%, dự kiến hoàn thành sau 6 tháng."},
-            {"id": "G_2", "name": "Du lịch hè Phú Quốc", "icon": "plane", "target": 12000000, "target_amount": 12000000, "current": 4500000, "current_amount": 4500000, "color": "#3b82f6", "deadline": "2026-07", "ai_forecast": "Tiến độ đạt 38%, cần tiết kiệm thêm 1.500.000đ/tháng."},
-            {"id": "G_3", "name": "Mua laptop mới", "icon": "laptop", "target": 25000000, "target_amount": 25000000, "current": 15000000, "current_amount": 15000000, "color": "#a855f7", "deadline": "2026-09", "ai_forecast": "Tiến độ đạt 60%, duy trì tiến độ hiện tại để mua đúng kế hoạch."}
-        ]
-        update_user_field(user['id'], 'savings_goals', savings_goals)
-    else:
-        for g in savings_goals:
-            c = g.get('current', g.get('current_amount', 0))
-            t = g.get('target', g.get('target_amount', 1))
-            g['current'] = c
-            g['current_amount'] = c
-            g['target'] = t
-            g['target_amount'] = t
-            g['icon'] = str(g.get('icon', 'bullseye')).replace('fa-', '')
+    # Dùng danh sách mục tiêu đã tính ai_forecast động từ health_data
+    savings_goals = health_data.get('savings_goals') or user.get('savings_goals') or []
+    for g in savings_goals:
+        c = g.get('current', g.get('current_amount', 0))
+        t = g.get('target', g.get('target_amount', 1))
+        g['current'] = c
+        g['current_amount'] = c
+        g['target'] = t
+        g['target_amount'] = t
+        g['icon'] = str(g.get('icon', 'bullseye')).replace('fa-', '')
     return render_template('goals.html', user=user, goals=savings_goals, health=health_data)
 
 # ==========================================================================
@@ -2703,33 +3277,53 @@ def profile():
 def api_profile_update():
     user = get_current_user() or session['user']
     user_id = user['id']
-    data = request.get_json() or {}
+    data = request.get_json(silent=True) or {}
     
-    full_name = data.get('full_name', '').strip()
-    email = data.get('email', '').strip()
-    phone = data.get('phone', '').strip()
-    occupation = data.get('occupation', '').strip()
-    monthly_income_raw = data.get('monthly_income', 0)
-    try:
-        monthly_income = float(monthly_income_raw)
-    except (ValueError, TypeError):
-        monthly_income = user.get('monthly_income', 18000000)
+    full_name = str(data.get('full_name') or '').strip()
+    email = str(data.get('email') or '').strip().lower()
+    phone_provided = 'phone' in data
+    phone = str(data.get('phone') or '').strip()
+    occ_provided = 'occupation' in data
+    occupation = str(data.get('occupation') or '').strip()
+
+    if email and ('@' not in email or '.' not in email.split('@')[-1]):
+        return jsonify({"status": "error", "message": "Địa chỉ email không hợp lệ!"}), 400
+
+    # Kiểm tra trùng email/SĐT với người dùng khác trước khi ghi DB
+    with SessionLocal() as db:
+        if email:
+            dup_email = db.query(User.id).filter(User.email.ilike(email), User.id != user_id).first()
+            if dup_email:
+                return jsonify({"status": "error", "message": "Email này đã được tài khoản khác sử dụng!"}), 400
+        if phone:
+            dup_phone = db.query(User.id).filter(User.phone == phone, User.id != user_id).first()
+            if dup_phone:
+                return jsonify({"status": "error", "message": "Số điện thoại này đã được tài khoản khác sử dụng!"}), 400
 
     updates = {}
     if full_name:
         updates['full_name'] = full_name
     if email:
         updates['email'] = email
-    if phone:
-        updates['phone'] = phone
-    if occupation:
-        updates['occupation'] = occupation
-    if monthly_income > 0:
-        updates['monthly_income'] = monthly_income
+    if phone_provided:
+        updates['phone'] = phone or None
+    if occ_provided:
+        updates['occupation'] = occupation or "Cá nhân"
 
-    updated_user = update_user(user_id, updates)
+    if 'monthly_income' in data and str(data.get('monthly_income')).strip() != '':
+        parsed_income = _parse_vnd_amount(data.get('monthly_income'))
+        if parsed_income is None or parsed_income <= 0:
+            return jsonify({"status": "error", "message": "Thu nhập hàng tháng phải lớn hơn 0đ!"}), 400
+        updates['monthly_income'] = int(parsed_income)
+
+    try:
+        updated_user = update_user(user_id, updates)
+    except Exception as e:
+        return jsonify({"status": "error", "message": f"Không thể cập nhật hồ sơ: {str(e)}"}), 400
+
     if updated_user:
-        session['user'] = sanitize_user(updated_user)
+        sanitized = sanitize_user(updated_user)
+        session['user'] = _compact_session_user(sanitized)
         log_action(
             actor=user['username'],
             action="Cập nhật thông tin cá nhân",
@@ -2737,7 +3331,7 @@ def api_profile_update():
             result="Success",
             details=f"Cập nhật: {list(updates.keys())}"
         )
-        return jsonify({"status": "success", "message": "Cập nhật thông tin thành công!", "user": sanitize_user(updated_user)})
+        return jsonify({"status": "success", "message": "Cập nhật thông tin thành công!", "user": sanitized})
     return jsonify({"status": "error", "message": "Không thể cập nhật hồ sơ!"}), 400
 
 @app.route('/api/profile/change-password', methods=['POST'])
@@ -2745,22 +3339,23 @@ def api_profile_update():
 def api_profile_change_password():
     user = get_current_user() or session['user']
     user_id = user['id']
-    data = request.get_json() or {}
+    data = request.get_json(silent=True) or {}
 
-    old_password = data.get('old_password', '').strip()
-    new_password = data.get('new_password', '').strip()
+    old_password = str(data.get('old_password') or '').strip()
+    new_password = str(data.get('new_password') or '').strip()
+    min_len = max(4, int(load_system_settings().get('min_password_length', 6) or 6))
 
-    if not new_password or len(new_password) < 4:
-        return jsonify({"status": "error", "message": "Mật khẩu mới phải có ít nhất 4 ký tự!"}), 400
+    if not new_password or len(new_password) < min_len:
+        return jsonify({"status": "error", "message": f"Mật khẩu mới phải có ít nhất {min_len} ký tự!"}), 400
 
     matched = get_user_by_id(user_id)
     if not matched:
         return jsonify({"status": "error", "message": "Người dùng không tồn tại!"}), 404
-    auth_check = authenticate_user(user.get("username"), old_password)
+    auth_check = authenticate_user(user.get("username"), old_password, log_event=False)
     if not auth_check.get("success"):
         return jsonify({"status": "error", "message": "Mật khẩu hiện tại không chính xác!"}), 400
 
-    reset_user_password(user_id, new_password)
+    reset_user_password(user_id, new_password, log_event=False)
     log_action(
         actor=user['username'],
         action="Đổi mật khẩu tài khoản",
@@ -2776,135 +3371,108 @@ def api_profile_change_password():
 @app.route('/api/sync-bank', methods=['POST'])
 @login_required
 def api_sync_bank():
-    """Đồng bộ giao dịch và số dư tài khoản ngân hàng liên kết qua Open API v2.1."""
-    data = request.get_json() or {}
-    bank_query = (data.get('bank') or data.get('bank_id') or 'VCB').strip()
+    """Đồng bộ giao dịch và số dư tài khoản ngân hàng liên kết qua Open API v2.1 (bắt buộc có Consent ACTIVE)."""
+    data = request.get_json(silent=True) or {}
+    bank_query = str(data.get('bank') or data.get('bank_id') or '').strip()
+    if not bank_query:
+        return jsonify({"status": "error", "success": False, "message": "Vui lòng chọn ngân hàng cần đồng bộ!"}), 400
     bank_query_lower = bank_query.lower()
-    user = get_current_user() or session['user']
+    user = get_current_user()
     user_id = user['id']
+
+    consents = user.get('consents', [])
+    consent_by_id = {c.get('consent_id'): c for c in consents if c.get('consent_id')}
 
     wallets = user.get('wallets', [])
     target_wallet = None
     for w in wallets:
-        if bank_query_lower in w.get('name', '').lower() or \
-           bank_query_lower in w.get('provider', '').lower() or \
-           bank_query_lower == str(w.get('bank_id', '')).lower() or \
-           bank_query_lower == str(w.get('id', '')).lower():
+        if (
+            bank_query_lower == str(w.get('id', '')).lower()
+            or bank_query_lower == str(w.get('bank_id', '') or w.get('provider_code', '')).lower()
+            or bank_query_lower in str(w.get('name', '')).lower()
+            or bank_query_lower in str(w.get('provider', '')).lower()
+        ):
             target_wallet = w
             break
 
-    # Kiểm tra consent tương ứng
-    existing_consent = next((c for c in user.get('consents', []) if 
-                             c.get('bank_id', '').lower() == bank_query_lower or 
-                             bank_query_lower in c.get('bank_name', '').lower()), None)
+    matched_consent = None
+    if target_wallet and target_wallet.get('consentId'):
+        matched_consent = consent_by_id.get(target_wallet.get('consentId'))
+    if not matched_consent:
+        matched_consent = next(
+            (c for c in consents
+             if str(c.get('bank_id', '')).lower() == bank_query_lower
+             or bank_query_lower in str(c.get('bank_name', '')).lower()),
+            None,
+        )
+
+    # Tuân thủ NĐ 13 / TT 64: tuyệt đối không tự tạo consent hoặc đồng bộ khi consent bị thu hồi/chưa cấp
+    if not matched_consent or matched_consent.get('status') != 'ACTIVE':
+        return jsonify({
+            "status": "error",
+            "success": False,
+            "message": "Chưa có ủy quyền Open Banking đang hoạt động cho ngân hàng này (hoặc đã bị thu hồi). Vui lòng kết nối hoặc cấp lại quyền trước!"
+        }), 403
+
+    scopes = matched_consent.get('scopes') or []
+    has_read = ("read_balance" in scopes or "read_transactions" in scopes) if isinstance(scopes, list) else bool(scopes.get("read_balance") or scopes.get("read_transactions"))
+    if not has_read:
+        return jsonify({
+            "status": "error",
+            "success": False,
+            "message": "Ủy quyền hiện không bật phạm vi đọc số dư hoặc giao dịch!"
+        }), 403
+
+    if not target_wallet:
+        target_wallet = next((w for w in wallets if w.get('consentId') == matched_consent.get('consent_id')), None)
+
+    if not target_wallet:
+        return jsonify({"status": "error", "success": False, "message": "Không tìm thấy ví liên kết cho ngân hàng này!"}), 404
 
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
-
-    if target_wallet:
-        target_wallet['lastSyncedAt'] = now_str
-        target_wallet['updatedAt'] = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
-        update_user_field(user_id, 'wallets', wallets)
-        session['user'] = get_user_by_id(user_id)
-        session['user_wallets'] = wallets
+    target_wallet['lastSyncedAt'] = now_str
+    target_wallet['updatedAt'] = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
+    update_user_field(user_id, 'wallets', wallets)
+    refreshed = get_user_by_id(user_id)
+    if refreshed:
+        session['user'] = _compact_session_user(sanitize_user(refreshed))
+        session['user_wallets'] = refreshed.get('wallets', [])
         session.modified = True
 
-        bank_display = target_wallet.get('provider') or target_wallet.get('name')
-        log_action(
-            actor=user['username'],
-            action="Đồng bộ Open Banking AIS",
-            target=bank_display,
-            result="Success",
-            details=f"Cập nhật số dư và lịch sử giao dịch mới nhất qua Open API v2.1 (Thông tư 64/2024/TT-NHNN). Số dư: {target_wallet.get('currentBalance', 0):,.0f}đ"
-        )
-        return jsonify({
-            "status": "success",
-            "success": True,
-            "bank": bank_display,
-            "wallet_id": target_wallet.get('id'),
-            "new_transactions": 0,
-            "current_balance": target_wallet.get('currentBalance', 0),
-            "last_synced": now_str,
-            "message": f"Đã đồng bộ dữ liệu mới nhất từ {bank_display}!"
-        })
-
-    # Nếu ví chưa có nhưng có consent -> tìm ví theo consentId
-    if existing_consent and existing_consent.get('status') == 'ACTIVE':
-        for w in wallets:
-            if w.get('consentId') == existing_consent.get('consent_id'):
-                w['lastSyncedAt'] = now_str
-                w['updatedAt'] = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
-                target_wallet = w
-                break
-        if target_wallet:
-            update_user_field(user_id, 'wallets', wallets)
-            session['user'] = get_user_by_id(user_id)
-            session['user_wallets'] = wallets
-            session.modified = True
-            return jsonify({
-                "status": "success",
-                "success": True,
-                "bank": existing_consent.get('bank_name'),
-                "wallet_id": target_wallet.get('id'),
-                "new_transactions": 0,
-                "current_balance": target_wallet.get('currentBalance', 0),
-                "last_synced": now_str,
-                "message": f"Đã đồng bộ dữ liệu mới nhất từ {existing_consent.get('bank_name')}!"
-            })
-
-    # Nếu chưa có consent -> Liên kết mới tự động
-    result = simulate_bank_connection(bank_query.upper(), consent_confirmed=True)
-    if result.get('success'):
-        new_consent = result['consent']
-        new_wallet = result['wallet']
-        updated_consents = [new_consent] + [c for c in user.get('consents', []) if c.get('bank_id') != new_consent['bank_id']]
-        updated_wallets = [new_wallet] + [w for w in user.get('wallets', []) if w.get('id') != new_wallet['id']]
-        update_user(user_id, {
-            "consents": updated_consents,
-            "wallets": updated_wallets
-        })
-        session['user'] = get_user_by_id(user_id)
-        session['user_wallets'] = updated_wallets
-        session.modified = True
-        log_action(
-            actor=user['username'],
-            action="Liên kết Open Banking thành công",
-            target=result.get('bank', bank_query),
-            result="Success",
-            details="Kết nối và đồng bộ lịch sử giao dịch qua Open API v2.1"
-        )
-        return jsonify({
-            "status": "success",
-            "success": True,
-            "bank": result.get('bank', bank_query),
-            "wallet_id": new_wallet.get('id'),
-            "new_transactions": 0,
-            "current_balance": new_wallet.get('currentBalance', 0),
-            "last_synced": now_str,
-            "message": f"Đã liên kết và đồng bộ thành công với {result.get('bank', bank_query)}!"
-        })
-
-    return jsonify({"status": "error", "success": False, "message": "Không tìm thấy thông tin ngân hàng cần đồng bộ"}), 404
+    bank_display = target_wallet.get('provider') or matched_consent.get('bank_name') or target_wallet.get('name')
+    log_action(
+        actor=user['username'],
+        action="Đồng bộ Open Banking AIS",
+        target=bank_display,
+        result="Success",
+        details=f"Cập nhật số dư và lịch sử giao dịch mới nhất qua Open API v2.1 (Thông tư 64/2024/TT-NHNN). Số dư: {target_wallet.get('currentBalance', 0):,.0f}đ"
+    )
+    return jsonify({
+        "status": "success",
+        "success": True,
+        "bank": bank_display,
+        "wallet_id": target_wallet.get('id'),
+        "new_transactions": 0,
+        "current_balance": target_wallet.get('currentBalance', 0),
+        "last_synced": now_str,
+        "message": f"Đã đồng bộ dữ liệu mới nhất từ {bank_display}!"
+    })
 
 @app.route('/api/open-banking/connect', methods=['POST'])
 @login_required
 def api_open_banking_connect():
     """
-    Quy trình kết nối Open Banking API & Ví điện tử đầy đủ chuẩn Nghị định 13:
-    - Nhận thông tin tài khoản, ngân hàng, scopes
-    - Bắt buộc kiểm tra consent_confirmed
-    - Lưu ủy quyền Consent vào users.json với thời hạn 90 ngày
-    - Tự động sinh Ví 'Đã kết nối' vào danh sách ví
-    - Ghi nhận Audit Log an ninh hệ thống
+    Quy trình kết nối Open Banking API & Ví điện tử đầy đủ chuẩn Nghị định 13.
     """
-    data = request.get_json() or {}
-    bank_id = (data.get('bank_id') or 'VCB').strip()
-    account_no = (data.get('account_no') or '').strip()
-    custom_balance = data.get('initialBalance')
-    try:
-        if custom_balance is not None and str(custom_balance).strip() != '':
-            custom_balance = float(str(custom_balance).replace('.', '').replace(',', ''))
-    except (TypeError, ValueError):
-        custom_balance = None
+    data = request.get_json(silent=True) or {}
+    bank_id = str(data.get('bank_id') or 'VCB').strip()
+    account_no = str(data.get('account_no') or '').strip()
+    custom_balance = None
+    raw_bal = data.get('initialBalance')
+    if raw_bal is not None and str(raw_bal).strip() != '':
+        parsed_bal = _parse_vnd_amount(raw_bal)
+        if parsed_bal is not None and parsed_bal >= 0:
+            custom_balance = parsed_bal
         
     scopes = data.get('scopes', {})
     consent_confirmed = bool(data.get('consent_confirmed', False))
@@ -2929,35 +3497,45 @@ def api_open_banking_connect():
         msg = result.get('message', 'Lỗi liên kết')
         return jsonify({"success": False, "status": "error", "message": msg, "error": msg}), 400
 
-    user = get_current_user() or session['user']
+    user = get_current_user()
     user_id = user['id']
 
     new_consent = result['consent']
-    existing_consents = [c for c in user.get('consents', []) if c.get('bank_id') != new_consent['bank_id']]
+    new_bank_code = str(new_consent.get('bank_id') or '').upper()
+    existing_consents = [
+        c for c in user.get('consents', [])
+        if str(c.get('bank_id') or c.get('provider_code') or '').upper() != new_bank_code
+    ]
     updated_consents = [new_consent] + existing_consents
 
     new_wallet = result['wallet']
-    existing_wallets = [
-        w for w in user.get('wallets', []) 
-        if w.get('id') != new_wallet['id'] 
-        and w.get('consentId') != new_consent['consent_id']
-        and w.get('provider') != new_wallet.get('provider')
-        and w.get('bank_id') != new_wallet.get('bank_id')
-    ]
+    # Chỉ thay thế ví cũ cùng ngân hàng/provider_code; GIỮ NGUYÊN toàn bộ các ví khác!
+    existing_wallets = []
+    for w in user.get('wallets', []):
+        w_code = str(w.get('bank_id') or w.get('provider_code') or '').upper()
+        same_bank = bool(new_bank_code and w_code and w_code == new_bank_code)
+        same_id = (w.get('id') == new_wallet['id'])
+        if not same_bank and not same_id:
+            existing_wallets.append(w)
     updated_wallets = [new_wallet] + existing_wallets
 
-    update_user(user_id, {
-        "consents": updated_consents,
-        "wallets": updated_wallets
-    })
-    session['user'] = get_user_by_id(user_id)
-    session['user_wallets'] = updated_wallets
+    try:
+        updated_user = update_user(user_id, {
+            "consents": updated_consents,
+            "wallets": updated_wallets
+        })
+    except Exception as e:
+        return jsonify({"success": False, "status": "error", "message": f"Lỗi lưu liên kết ngân hàng: {str(e)}", "error": str(e)}), 400
+
+    refreshed = sanitize_user(updated_user) if updated_user else get_current_user()
+    session['user'] = _compact_session_user(refreshed)
+    session['user_wallets'] = refreshed.get('wallets', [])
     session.modified = True
 
     log_action(
         actor=user['username'],
         action="Liên kết Open Banking thành công",
-        target=f"{new_consent['bank_name']} ({new_consent['account_no']})",
+        target=f"{new_consent['bank_name']} ({new_consent.get('account_no_masked') or ''})",
         result="Success",
         details=f"Cấp quyền AIS 90 ngày theo Nghị định 13/2023/NĐ-CP & Thông tư 64/2024/TT-NHNN. ID: {new_consent['consent_id']}"
     )
@@ -2968,9 +3546,9 @@ def api_open_banking_connect():
         "message": f"Liên kết thành công với {new_consent['bank_name']}!",
         "bank_name": new_consent['bank_name'],
         "consent": new_consent,
-        "wallet": new_wallet,
-        "wallets": updated_wallets,
-        "user": session['user']
+        "wallet": next((w for w in refreshed.get('wallets', []) if str(w.get('provider_code') or '').upper() == new_bank_code), new_wallet),
+        "wallets": refreshed.get('wallets', []),
+        "user": refreshed
     })
 
 # ==========================================================================
@@ -2982,91 +3560,120 @@ def api_open_banking_connect():
 def api_simulate_bank_transaction():
     """
     Luồng Demo: Mô phỏng phát sinh giao dịch mới từ ngân hàng (Webhook Event).
-    - Tự động gọi FinLab AI Categorizer phân tích ngữ nghĩa tiếng Việt
-    - Gán rổ ngân sách (Needs/Wants/Savings) & tính confidence score
-    - Kiểm tra chi tiêu bốc đồng (ban đêm) hoặc dịch vụ số định kỳ (Subscription)
-    - Trừ/cộng số dư của ví ngân hàng tương ứng thời gian thực
-    - Thêm vào sổ giao dịch và cập nhật ngân sách
     """
-    data = request.get_json() or {}
-    bank_name = (data.get('bank') or 'Vietcombank').strip()
-    try:
-        amount = float(str(data.get('amount', 45000)).replace('.', '').replace(',', ''))
-    except (ValueError, TypeError):
-        amount = 45000.0
-    txn_type = (data.get('type') or 'OUTFLOW').strip().upper()
-    description = (data.get('description') or 'Cà phê Highlands').strip()
+    data = request.get_json(silent=True) or {}
+    bank_name = str(data.get('bank') or 'Vietcombank').strip()
+    amount = _parse_vnd_amount(data.get('amount', 45000), default=0)
+    if not amount or amount <= 0:
+        return jsonify({"success": False, "status": "error", "message": "Số tiền giao dịch phải lớn hơn 0!"}), 400
 
-    user = get_current_user() or session['user']
+    txn_type = str(data.get('type') or 'OUTFLOW').strip().upper()
+    if txn_type not in ('INFLOW', 'OUTFLOW'):
+        return jsonify({"success": False, "status": "error", "message": "Loại giao dịch phải là INFLOW hoặc OUTFLOW!"}), 400
+
+    description = str(data.get('description') or 'Cà phê Highlands').strip()
+    user = get_current_user()
     user_id = user['id']
 
-    # 1. Phân loại qua AI NLP Categorizer
     cat_result = categorize_transaction(description, txn_type=txn_type)
 
-    # 2. Sinh mã tham chiếu và giao dịch ngân hàng
     bank_prefix = "VCB"
-    if "techcom" in bank_name.lower():
+    if "techcom" in bank_name.lower() or bank_name.upper() == "TCB":
         bank_prefix = "TCB"
     elif "mb" in bank_name.lower():
         bank_prefix = "MBB"
-    elif "vietin" in bank_name.lower():
+    elif "vietin" in bank_name.lower() or bank_name.upper() == "CTG":
         bank_prefix = "CTG"
     elif "momo" in bank_name.lower():
         bank_prefix = "MOMO"
 
     now_dt = datetime.now()
     now_str = now_dt.strftime("%Y-%m-%d %H:%M:%S")
-    ref_code = f"{bank_prefix}.{now_dt.strftime('%Y%m%d%H%M%S')}.{int(time.time()%1000)}"
+    now_iso = now_dt.isoformat(timespec="seconds")
+    ref_code = f"{bank_prefix}.{now_dt.strftime('%Y%m%d%H%M%S')}.{secrets.token_hex(3)}"
+
+    updated_balance = None
+    saved_wallet_id = None
+    with session_scope() as db:
+        db.execute(text("BEGIN IMMEDIATE"))
+        user_wallets = db.query(Wallet).filter(
+            Wallet.user_id == user_id,
+            Wallet.connection_status != "ARCHIVED",
+        ).all()
+
+        target_wallet = None
+        for w in user_wallets:
+            if (
+                bank_name.lower() in (w.wallet_name or '').lower()
+                or bank_prefix.upper() == str(w.provider_code or '').upper()
+            ):
+                target_wallet = w
+                break
+        if target_wallet is None and user_wallets:
+            target_wallet = user_wallets[0]
+
+        cat_row = db.query(Category).filter(Category.category_name == cat_result["category"]).first()
+        txn_source = "OPEN_BANKING" if (target_wallet and target_wallet.consent_id) else "MANUAL"
+
+        txn_id = f"TXN_OB_{int(time.time()*1000000)}_{secrets.token_hex(2)}"
+        db.add(Transaction(
+            id=txn_id,
+            wallet_id=target_wallet.id if target_wallet else None,
+            category_id=cat_row.id if cat_row else None,
+            timestamp=now_str,
+            type=txn_type,
+            amount=int(amount),
+            description=description,
+            source=txn_source,
+            reference_code=ref_code,
+        ))
+
+        if target_wallet:
+            old_bal = int(target_wallet.current_balance or 0)
+            if txn_type == 'OUTFLOW':
+                target_wallet.current_balance = max(0, old_bal - int(amount))
+            else:
+                target_wallet.current_balance = old_bal + int(amount)
+            target_wallet.last_synced_at = now_dt.strftime("%Y-%m-%d %H:%M")
+            target_wallet.updated_at = now_iso
+            updated_balance = target_wallet.current_balance
+            saved_wallet_id = target_wallet.id
+
+        # Cộng tiền lẻ Heo đất làm tròn nếu OUTFLOW
+        if txn_type == 'OUTFLOW':
+            db_user_row = db.get(User, user_id)
+            if db_user_row and db_user_row.round_up_enabled:
+                step = int(db_user_row.round_up_step or 10000)
+                if step not in (10000, 50000):
+                    step = 10000
+                rem = int(amount) % step
+                if rem > 0:
+                    db_user_row.round_up_accumulated = int(db_user_row.round_up_accumulated or 0) + (step - rem)
 
     new_txn = {
-        "id": f"TXN_OB_{int(time.time()*1000)}",
+        "id": txn_id,
         "timestamp": now_str,
         "bank": bank_name,
         "account_number": "••• " + ref_code[-4:],
         "type": txn_type,
-        "amount": amount,
+        "amount": int(amount),
         "description": description,
         "reference_code": ref_code,
+        "category": cat_result["category"],
         "ai_category": cat_result["category"],
         "ai_bucket": cat_result["bucket"],
         "ai_confidence": cat_result["confidence_score"],
         "is_night_spending": cat_result.get("is_night_spending", False),
         "is_subscription": cat_result.get("is_subscription", False),
-        "source": "OPEN_BANKING_WEBHOOK"
+        "source": txn_source,
     }
 
-    # 3. Lưu vào custom_transactions
-    custom_txns = user.get('custom_transactions') or session.get('custom_transactions', [])
-    updated_txns = [new_txn] + custom_txns
-    update_user_field(user_id, 'custom_transactions', updated_txns)
-    session['custom_transactions'] = updated_txns
+    refreshed = get_user_by_id(user_id)
+    if refreshed:
+        session['user'] = _compact_session_user(sanitize_user(refreshed))
+        session['user_wallets'] = refreshed.get('wallets', [])
+        session.modified = True
 
-    # 4. Cập nhật số dư của ví ngân hàng tương ứng
-    wallets = user.get('wallets', [])
-    target_wallet = None
-    for w in wallets:
-        if (bank_name.lower() in w.get('name', '').lower() or 
-            bank_name.lower() in w.get('provider', '').lower() or 
-            bank_prefix.upper() == str(w.get('bank_id', '')).upper()):
-            target_wallet = w
-            break
-
-    updated_balance = None
-    if target_wallet:
-        old_bal = float(target_wallet.get('currentBalance', 0))
-        if txn_type == 'OUTFLOW':
-            target_wallet['currentBalance'] = max(0, old_bal - amount)
-        else:
-            target_wallet['currentBalance'] = old_bal + amount
-        target_wallet['lastSyncedAt'] = now_dt.strftime("%Y-%m-%d %H:%M")
-        update_user_field(user_id, 'wallets', wallets)
-        session['user_wallets'] = wallets
-        updated_balance = target_wallet['currentBalance']
-
-    session['user'] = get_user_by_id(user_id)
-    session.modified = True
-
-    # 5. Ghi Audit Log chuẩn Nghị định 13
     log_action(
         actor=user['username'],
         action="Webhook Open Banking: Phát sinh giao dịch mới",
@@ -3083,7 +3690,7 @@ def api_simulate_bank_transaction():
         "message": f"Nhận diện thành công giao dịch mới từ {bank_name}!",
         "transaction": new_txn,
         "updated_wallet_balance": updated_balance,
-        "wallet_id": target_wallet.get('id') if target_wallet else None,
+        "wallet_id": saved_wallet_id,
         "ai_analysis": {
             "category": cat_result["category"],
             "bucket": cat_result["bucket"],
@@ -3097,8 +3704,9 @@ def api_simulate_bank_transaction():
 @app.route('/api/chat', methods=['POST'])
 @login_required
 def api_chat():
-    data = request.get_json() or {}
-    user_message = data.get('message', '').strip()
+    data = request.get_json(silent=True) or {}
+    raw_msg = data.get('message')
+    user_message = str(raw_msg).strip() if raw_msg is not None else ''
     if not user_message:
         return jsonify({"reply": "Xin vui lòng nhập câu hỏi của bạn!"})
     enriched_txns, health_data = get_financial_data()
@@ -3127,11 +3735,12 @@ def api_chat():
 
     if use_llm:
         masked_summary = ", ".join(meta.get("masked_fields") or []) or "Không phát hiện PII thô"
+        audit_result = "Success" if not meta.get("fallback_reason") else f"Fallback ({meta.get('fallback_reason')})"
         log_action(
             actor=user.get('username') or user.get('id', 'user'),
             action='AI Chatbot Hybrid (Ẩn danh PII - NĐ 13)',
             target=meta.get('engine', 'rule-based-offline'),
-            result='Success',
+            result=audit_result,
             details=f"Đã che: [{masked_summary}] | Prompt gửi AI: {meta.get('masked_question', '')[:120]}",
             ip=request.remote_addr or '127.0.0.1',
         )
@@ -3152,144 +3761,175 @@ def api_transactions():
     return jsonify({"total": len(enriched), "transactions": enriched})
 
 # ==========================================================================
-# 11. Wallet API (Persisted in users.json to avoid session cookie overflow)
+# 11. Wallet API (SQLite ACID + Kiểm soát Consent read_balance)
 # ==========================================================================
+def _mask_wallets_by_consent(user):
+    """Ẩn số dư đối với các ví ngân hàng đã bị thu hồi quyền hoặc tắt scope read_balance."""
+    consents = {c.get('consent_id'): c for c in (user.get('consents') or []) if c.get('consent_id')}
+    out = []
+    for w in (user.get('wallets') or []):
+        wc = dict(w)
+        cid = wc.get('consentId')
+        if cid and cid in consents:
+            c = consents[cid]
+            scopes = c.get('scopes') or []
+            has_bal = ("read_balance" in scopes) if isinstance(scopes, list) else bool(scopes.get("read_balance", False))
+            if c.get('status') != 'ACTIVE' or not has_bal:
+                wc['balanceHidden'] = True
+                wc['currentBalance'] = None
+                wc['current_balance'] = None
+        out.append(wc)
+    return out
+
+
 @app.route('/api/wallets', methods=['GET'])
 @login_required
 def api_get_wallets():
-    """Trả về danh sách ví của người dùng hiện tại từ users.json."""
-    user = get_current_user() or session['user']
-    wallets_list = user.get('wallets') or session.get('user_wallets', [])
+    """Trả về danh sách ví của người dùng hiện tại từ SQLite."""
+    user = get_current_user()
+    wallets_list = _mask_wallets_by_consent(user)
     return jsonify({"success": True, "wallets": wallets_list})
 
 @app.route('/api/wallets', methods=['POST'])
 @login_required
 def api_add_wallet():
-    """Thêm ví mới vào danh sách và lưu vào users.json."""
-    data = request.get_json() or {}
-    name = (data.get('name') or '').strip()
+    """Thêm ví mới vào danh sách và lưu vào SQLite."""
+    data = request.get_json(silent=True) or {}
+    name = str(data.get('name') or '').strip()
     if not name:
         return jsonify({"success": False, "error": "Tên ví là bắt buộc!"}), 400
-    balance_raw = data.get('initialBalance', 0)
-    try:
-        balance = float(str(balance_raw).replace('.', '').replace(',', ''))
-        if balance < 0:
-            return jsonify({"success": False, "error": "Số dư không được âm!"}), 400
-    except (TypeError, ValueError):
-        return jsonify({"success": False, "error": "Số dư không hợp lệ!"}), 400
 
-    client_id = (data.get('id') or '').strip()
-    import re as _re
-    if not client_id or not _re.match(r'^[A-Za-z0-9_\-]{1,64}$', client_id):
-        client_id = f"W_{int(time.time()*1000)}"
+    balance = _parse_vnd_amount(data.get('initialBalance', 0))
+    if balance is None or balance < 0:
+        return jsonify({"success": False, "error": "Số dư không hợp lệ hoặc âm!"}), 400
 
+    user = get_current_user()
+    user_id = user['id']
+    # Luôn sinh ID duy nhất server-side nếu ID gửi lên thuộc user khác
+    client_id = str(data.get('id') or '').strip()
+    if not client_id or not re.match(r'^[A-Za-z0-9_\-]{1,64}$', client_id):
+        client_id = f"W_{uuid.uuid4().hex[:12]}"
+    else:
+        with SessionLocal() as db:
+            conflict = db.query(Wallet).filter(Wallet.id == client_id, Wallet.user_id != user_id).first()
+            if conflict:
+                client_id = f"W_{uuid.uuid4().hex[:12]}"
+
+    now_iso = time.strftime('%Y-%m-%dT%H:%M:%S')
     wallet = {
         "id": client_id,
         "name": name,
-        "type": data.get('type', 'other'),
-        "provider": (data.get('provider') or '').strip(),
-        "initialBalance": balance,
-        "currentBalance": balance,
-        "managementMode": data.get('managementMode', 'manual'),
-        "connectionStatus": data.get('connectionStatus', 'none'),
-        "consentId": data.get('consentId'),
-        "note": (data.get('note') or '').strip(),
-        "createdAt": data.get('createdAt') or time.strftime('%Y-%m-%dT%H:%M:%S'),
-        "updatedAt": time.strftime('%Y-%m-%dT%H:%M:%S'),
+        "type": data.get('type', 'cash'),
+        "provider": str(data.get('provider') or '').strip(),
+        "initialBalance": int(balance),
+        "currentBalance": int(balance),
+        "managementMode": "manual",
+        "connectionStatus": "MANUAL",
+        "consentId": None,
+        "note": str(data.get('note') or '').strip(),
+        "createdAt": now_iso,
+        "updatedAt": now_iso,
     }
     
-    user = get_current_user() or session['user']
-    user_id = user['id']
-    current_wallets = user.get('wallets') or session.get('user_wallets', [])
+    current_wallets = user.get('wallets', [])
     existing_ids = [w['id'] for w in current_wallets]
     if client_id in existing_ids:
         updated_wallets = [wallet if w['id'] == client_id else w for w in current_wallets]
     else:
         updated_wallets = current_wallets + [wallet]
 
-    update_user_field(user_id, 'wallets', updated_wallets)
-    session['user_wallets'] = updated_wallets
+    updated_user = update_user_field(user_id, 'wallets', updated_wallets)
+    session['user'] = _compact_session_user(updated_user)
+    session['user_wallets'] = updated_user.get('wallets', [])
     session.modified = True
-    return jsonify({"success": True, "wallet": wallet, "wallets": updated_wallets}), 201
+    saved_w = next((w for w in updated_user.get('wallets', []) if w['id'] == client_id), wallet)
+    return jsonify({"success": True, "wallet": saved_w, "wallets": updated_user.get('wallets', [])}), 201
 
 @app.route('/api/wallets/<wallet_id>', methods=['PUT'])
 @login_required
 def api_update_wallet(wallet_id):
     """Cập nhật thông tin ví."""
-    data = request.get_json() or {}
-    user = get_current_user() or session['user']
+    data = request.get_json(silent=True) or {}
+    user = get_current_user()
     user_id = user['id']
-    wallets_list = user.get('wallets') or session.get('user_wallets', [])
+    wallets_list = user.get('wallets', [])
     updated = None
     new_list = []
     for w in wallets_list:
         if w.get('id') == wallet_id:
             if 'name' in data:
-                w['name'] = (data['name'] or '').strip()
+                new_name = str(data.get('name') or '').strip()
+                if not new_name:
+                    return jsonify({"success": False, "error": "Tên ví không được để trống!"}), 400
+                w['name'] = new_name
             if 'type' in data:
                 w['type'] = data['type']
             if 'provider' in data:
-                w['provider'] = (data['provider'] or '').strip()
+                w['provider'] = str(data.get('provider') or '').strip()
             if 'note' in data:
-                w['note'] = (data['note'] or '').strip()
+                w['note'] = str(data.get('note') or '').strip()
             if 'currentBalance' in data:
-                try:
-                    bal = float(str(data['currentBalance']).replace('.', '').replace(',', ''))
-                    if bal >= 0:
-                        w['currentBalance'] = bal
-                except (TypeError, ValueError):
-                    pass
+                bal = _parse_vnd_amount(data['currentBalance'])
+                if bal is None or bal < 0:
+                    return jsonify({"success": False, "error": "Số dư ví không hợp lệ hoặc âm!"}), 400
+                w['currentBalance'] = int(bal)
             w['updatedAt'] = time.strftime('%Y-%m-%dT%H:%M:%S')
             updated = w
         new_list.append(w)
     if not updated:
         return jsonify({"success": False, "error": "Không tìm thấy ví!"}), 404
         
-    update_user_field(user_id, 'wallets', new_list)
-    session['user_wallets'] = new_list
+    updated_user = update_user_field(user_id, 'wallets', new_list)
+    session['user'] = _compact_session_user(updated_user)
+    session['user_wallets'] = updated_user.get('wallets', [])
     session.modified = True
     return jsonify({"success": True, "wallet": updated})
 
 @app.route('/api/wallets/<wallet_id>', methods=['DELETE'])
 @login_required
 def api_delete_wallet(wallet_id):
-    """Xóa ví theo ID."""
-    user = get_current_user() or session['user']
+    """Xóa (archive) ví theo ID."""
+    user = get_current_user()
     user_id = user['id']
-    wallets_list = user.get('wallets') or session.get('user_wallets', [])
+    wallets_list = user.get('wallets', [])
     new_list = [w for w in wallets_list if w.get('id') != wallet_id]
     if len(new_list) == len(wallets_list):
         return jsonify({"success": False, "error": "Không tìm thấy ví!"}), 404
         
-    update_user_field(user_id, 'wallets', new_list)
-    session['user_wallets'] = new_list
+    updated_user = update_user_field(user_id, 'wallets', new_list)
+    session['user'] = _compact_session_user(updated_user)
+    session['user_wallets'] = updated_user.get('wallets', [])
     session.modified = True
     return jsonify({"success": True})
 
 @app.route('/api/wallets/transfer', methods=['POST'])
 @login_required
 def api_transfer_wallet():
-    """Atomically update wallet balances and record both sides of a transfer."""
-    data = request.get_json() or {}
-    from_id = (data.get('fromId') or '').strip()
-    to_id   = (data.get('toId')   or '').strip()
-    try:
-        amount = float(str(data.get('amount', 0)).replace('.', '').replace(',', ''))
-    except (TypeError, ValueError):
-        amount = 0
+    """Chuyển tiền nội bộ nguyên tử (ACID BEGIN IMMEDIATE) giữa 2 ví đang hoạt động."""
+    data = request.get_json(silent=True) or {}
+    from_id = str(data.get('fromId') or '').strip()
+    to_id = str(data.get('toId') or '').strip()
+    amount = _parse_vnd_amount(data.get('amount', 0), default=0)
 
     if not from_id or not to_id:
         return jsonify({"success": False, "error": "Thiếu thông tin ví!"}), 400
     if from_id == to_id:
         return jsonify({"success": False, "error": "Ví nguồn và ví đích không được giống nhau!"}), 400
-    if amount <= 0 or not amount.is_integer():
+    if not amount or amount <= 0:
         return jsonify({"success": False, "error": "Số tiền phải lớn hơn 0!"}), 400
 
-    user = get_current_user() or session['user']
+    user = get_current_user()
     user_id = user['id']
+    now_iso = datetime.now().isoformat(timespec="seconds")
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     with session_scope() as db:
-        from_w = db.query(Wallet).filter_by(id=from_id, user_id=user_id).with_for_update().first()
-        to_w = db.query(Wallet).filter_by(id=to_id, user_id=user_id).with_for_update().first()
+        db.execute(text("BEGIN IMMEDIATE"))
+        from_w = db.query(Wallet).filter(
+            Wallet.id == from_id, Wallet.user_id == user_id, Wallet.connection_status != "ARCHIVED"
+        ).first()
+        to_w = db.query(Wallet).filter(
+            Wallet.id == to_id, Wallet.user_id == user_id, Wallet.connection_status != "ARCHIVED"
+        ).first()
         if not from_w:
             return jsonify({"success": False, "error": "Không tìm thấy ví nguồn!"}), 404
         if not to_w:
@@ -3298,32 +3938,49 @@ def api_transfer_wallet():
             return jsonify({"success": False, "error": f"Số dư ví '{from_w.wallet_name}' không đủ!"}), 400
         from_w.current_balance -= int(amount)
         to_w.current_balance += int(amount)
-        transfer_time = datetime.now().isoformat(timespec="seconds")
+        from_w.updated_at = now_iso
+        to_w.updated_at = now_iso
         transfer_id = uuid.uuid4().hex
         db.add_all([
             Transaction(
                 id=f"TRANSFER_{transfer_id}_OUT",
                 wallet_id=from_w.id,
-                timestamp=transfer_time,
+                timestamp=now_str,
                 type="OUTFLOW",
                 amount=int(amount),
                 description=f"Chuyển nội bộ đến {to_w.wallet_name}",
                 source="MANUAL",
+                reference_code=f"TRF.{transfer_id[:12]}.OUT",
             ),
             Transaction(
                 id=f"TRANSFER_{transfer_id}_IN",
                 wallet_id=to_w.id,
-                timestamp=transfer_time,
+                timestamp=now_str,
                 type="INFLOW",
                 amount=int(amount),
                 description=f"Chuyển nội bộ từ {from_w.wallet_name}",
                 source="MANUAL",
+                reference_code=f"TRF.{transfer_id[:12]}.IN",
+            ),
+            AuditLog(
+                id=f"LOG_{uuid.uuid4().hex}",
+                user_id=user_id,
+                actor_name=user['username'],
+                action="Chuyển tiền nội bộ giữa ví",
+                target=f"{from_w.wallet_name} → {to_w.wallet_name}",
+                result="Success",
+                details=f"Chuyển {int(amount):,}đ (ví nguồn còn {from_w.current_balance:,}đ, ví đích {to_w.current_balance:,}đ)",
+                ip=request.remote_addr or "127.0.0.1",
+                timestamp=now_str,
             ),
         ])
         from_balance = from_w.current_balance
         to_balance = to_w.current_balance
-    session['user_wallets'] = get_user_by_id(user_id).get("wallets", [])
-    session.modified = True
+    refreshed = get_user_by_id(user_id)
+    if refreshed:
+        session['user'] = _compact_session_user(sanitize_user(refreshed))
+        session['user_wallets'] = refreshed.get("wallets", [])
+        session.modified = True
     return jsonify({
         "success": True,
         "fromBalance": from_balance,
@@ -3333,25 +3990,37 @@ def api_transfer_wallet():
 # ==========================================================================
 # 11. QR Code Endpoint - Tạo QR code để mở trên điện thoại
 # ==========================================================================
-@app.route('/qr')
-def generate_qr_code():
-    """Tạo QR code để điện thoại scan mở ứng dụng."""
+def _resolve_mobile_url():
+    host_url = (request.host_url or '').rstrip('/')
+    host_only = (request.host or '').split(':')[0].lower()
+    if host_only not in ('localhost', '127.0.0.1', '0.0.0.0', ''):
+        return host_url, host_only, request.host.split(':')[1] if ':' in request.host else ('443' if request.is_secure else '80')
+    local_ip = 'localhost'
+    s = None
     try:
-        # Lấy IP address local
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         s.connect(("8.8.8.8", 80))
         local_ip = s.getsockname()[0]
-        s.close()
     except Exception:
         local_ip = 'localhost'
-    
+    finally:
+        if s is not None:
+            try:
+                s.close()
+            except Exception:
+                pass
     port = int(os.environ.get('PORT', 5000))
-    mobile_url = f'http://{local_ip}:{port}'
-    
+    return f'http://{local_ip}:{port}', local_ip, port
+
+
+@app.route('/qr')
+@login_required
+def generate_qr_code():
+    """Tạo QR code để điện thoại scan mở ứng dụng."""
+    mobile_url, _, _ = _resolve_mobile_url()
     if qrcode is None:
         return jsonify({'error': 'Thư viện qrcode chưa được cài đặt. Chạy: pip install qrcode'}), 501
 
-    # Tạo QR code
     qr = qrcode.QRCode(
         version=1,
         error_correction=qrcode.constants.ERROR_CORRECT_L,
@@ -3360,30 +4029,17 @@ def generate_qr_code():
     )
     qr.add_data(mobile_url)
     qr.make(fit=True)
-    
     img = qr.make_image(fill_color="black", back_color="white")
-    
-    # Chuyển hình ảnh thành bytes
     img_io = io.BytesIO()
     img.save(img_io, 'PNG')
     img_io.seek(0)
-    
     return send_file(img_io, mimetype='image/png')
 
 @app.route('/mobile-access')
+@login_required
 def mobile_access():
     """Trang hiển thị QR code để điện thoại scan."""
-    try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s.connect(("8.8.8.8", 80))
-        local_ip = s.getsockname()[0]
-        s.close()
-    except Exception:
-        local_ip = 'localhost'
-    
-    port = int(os.environ.get('PORT', 5000))
-    mobile_url = f'http://{local_ip}:{port}'
-    
+    mobile_url, local_ip, port = _resolve_mobile_url()
     return render_template('mobile_qr.html', mobile_url=mobile_url, ip_address=local_ip, port=port)
 
 # ==========================================================================

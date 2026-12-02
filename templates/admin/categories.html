@@ -99,10 +99,16 @@
                     </td>
                     <td style="text-align: right;">
                         <div style="display: inline-flex; gap: 0.4rem;">
-                            <button class="btn-admin btn-admin-secondary" style="padding: 0.35rem 0.65rem; font-size: 0.75rem;" onclick="openEditCategoryModal('{{ cat.id }}', '{{ cat.name }}', '{{ cat.type }}', '{{ cat.bucket }}', '{{ cat.icon }}', '{{ cat.color }}', '{{ cat.keywords|join(', ') }}')">
+                            <button class="btn-admin btn-admin-secondary" style="padding: 0.35rem 0.65rem; font-size: 0.75rem;"
+                                data-id="{{ cat.id }}" data-name="{{ cat.name }}" data-type="{{ cat.type }}"
+                                data-bucket="{{ cat.bucket }}" data-icon="{{ cat.icon }}" data-color="{{ cat.color }}"
+                                data-keywords="{{ cat.keywords|join(', ') }}"
+                                onclick="openEditCategoryModal(this.dataset.id, this.dataset.name, this.dataset.type, this.dataset.bucket, this.dataset.icon, this.dataset.color, this.dataset.keywords)">
                                 <i class="fa-solid fa-pen-to-square"></i> Sửa
                             </button>
-                            <button class="btn-admin btn-admin-secondary" style="padding: 0.35rem 0.65rem; font-size: 0.75rem; color: {{ '#34d399' if cat.is_hidden else '#fbbf24' }};" onclick="toggleHideCategory('{{ cat.id }}', '{{ cat.name }}', {{ 'true' if cat.is_hidden else 'false' }})">
+                            <button class="btn-admin btn-admin-secondary" style="padding: 0.35rem 0.65rem; font-size: 0.75rem; color: {{ '#34d399' if cat.is_hidden else '#fbbf24' }};"
+                                data-id="{{ cat.id }}" data-name="{{ cat.name }}" data-hidden="{{ 'true' if cat.is_hidden else 'false' }}"
+                                onclick="toggleHideCategory(this.dataset.id, this.dataset.name, this.dataset.hidden === 'true')">
                                 <i class="fa-solid {{ 'fa-eye' if cat.is_hidden else 'fa-eye-slash' }}"></i>
                                 {{ 'Hiện' if cat.is_hidden else 'Ẩn' }}
                             </button>

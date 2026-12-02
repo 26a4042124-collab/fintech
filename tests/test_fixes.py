@@ -1,4 +1,5 @@
 import os
+import re
 import sys
 import json
 import unittest
@@ -457,6 +458,500 @@ class TestFinLabFixes(unittest.TestCase):
             self.assertIn("Chấm điểm tín dụng AI", html)
             self.assertIn("/850", html)
             self.assertIn("Trợ lý AI FinLab", html)
+
+    def test_16_ocr_parser_and_category_mapping(self):
+        """Kiểm chứng parser OCR trên 4 mẫu hóa đơn thực tế (không dấu, iPOS, 2 dòng, không dấu chấm) & map danh mục DB."""
+        from modules.ocr import parse_receipt_text, map_category_to_allowed
+        from modules.ocr.ocr_scanner import normalize_and_validate
+        from modules.ai_categorizer import load_categories
+
+        db_cats = [c["name"] for c in load_categories() if not c.get("is_hidden", False) and c.get("type") == "EXPENSE"]
+
+        # 1. Highlands không dấu + coupon giảm giá + SĐT (không được bóc nhầm SĐT thành món!)
+        hd2_text = (
+            "HIGHLANDS COFFEE\nMai Hac De, Hai Ba Trung, Ha Noi\nSDT:024.7108.5353\n"
+            "Hoa Don Thanh Toan\nCheck: 200497\nNgay : 11-04-2026 13:16 POS01\n"
+            "1 Phin Sua Da L 45.000\n-Ecode Coupon giam -29.000\nThanh tien: 16.000\nTong tien: 16.000\nVietQRPay 16.000"
+        )
+        r1 = parse_receipt_text(hd2_text, db_cats)
+        self.assertEqual(r1["merchant"], "HIGHLANDS COFFEE")
+        self.assertEqual(r1["total_amount"], 16000)
+        self.assertEqual(r1["category"], "Ăn uống & Cà phê ngoài")
+        self.assertEqual(len(r1["items"]), 1)
+        self.assertEqual(r1["items"][0]["amount"], 16000)
+        self.assertNotIn("SDT", r1["items"][0]["name"].upper())
+
+        # 2. Bill iPOS 1 món (tên quán ở dưới, món == tổng tiền)
+        hd1_text = (
+            "HÓA ĐƠN THANH TOÁN\nSố HĐ: 260357\nTN: THU NGÂN - 120\nTRƯỜNG CHINH\n"
+            "Ngày: 26/11/2026\nGiờ ra: 12:54\nSTT Tên món SL Đơn giá Thành tiền\n"
+            "1 Cold brew nguyên bản 1 55,000 55,000\nTổng tiền: 55,000 đ\n"
+            "Tiny Cafe - 42 Ngõ 120 Trường Chinh\nPass Wifi: 12345678"
+        )
+        r2 = parse_receipt_text(hd1_text, db_cats)
+        self.assertEqual(r2["merchant"], "Tiny Cafe")
+        self.assertEqual(r2["total_amount"], 55000)
+        self.assertEqual(r2["items"][0]["name"], "Cold brew nguyên bản")
+
+        # 3. Format 2 dòng + số lượng x đơn giá
+        sample_text = (
+            "HIGHLANDS COFFEE\n15/01/2024 10:30 AM\n"
+            "Ca phe sua da\n1 x 35.000\nBanh mi que\n2 x 15.000\nTra dao\n1 x 45.000\nTONG CONG: 110.000 VND"
+        )
+        r3 = parse_receipt_text(sample_text, db_cats)
+        self.assertEqual(r3["total_amount"], 110000)
+        self.assertEqual(len(r3["items"]), 3)
+        self.assertEqual(sum(i["amount"] for i in r3["items"]), 110000)
+        self.assertEqual(r3["items"][1]["quantity"], 2)
+
+        # 4. Không có dấu phân cách ngàn + ngày dấu chấm + tiếng Việt có dấu
+        no_sep = "PHỞ BÒ HÀ NỘI\nNgày: 15.10.2026\nPhở tái nạm 2 55000 110000\nQuẩy nóng 1 10000 10000\nTổng cộng: 120000đ"
+        r4 = parse_receipt_text(no_sep, db_cats)
+        self.assertEqual(r4["total_amount"], 120000)
+        self.assertTrue(r4["timestamp"].startswith("2026-10-15"))
+        self.assertEqual(r4["category"], "Ăn uống & Cà phê ngoài")
+
+        # 5. normalize_and_validate xử lý an toàn timestamp hậu tố Z & map category DB
+        norm = normalize_and_validate({
+            "merchant": "Highlands",
+            "total_amount": "45.000đ",
+            "timestamp": "2026-04-11T13:16:00Z",
+            "category": "Cà phê",
+            "items": [{"name": "Phin Sữa Đá", "quantity": 1, "unit_price": 45000, "amount": 45000, "category": "Cà phê"}],
+            "confidence": 0.96,
+            "source": "gemini_vision",
+        }, db_cats)
+        self.assertEqual(norm["total_amount"], 45000)
+        self.assertEqual(norm["category"], "Ăn uống & Cà phê ngoài")
+        self.assertEqual(norm["timestamp"], "2026-04-11T13:16:00")
+        self.assertEqual(map_category_to_allowed("Khác", db_cats), "Chi tiêu khác")
+
+    def test_17_ocr_api_endpoints_and_acid_wallet_deduction(self):
+        """Kiểm chứng 3 API /api/ocr/*: upload, camera Base64, lưu nhiều món ACID (không lỗi UNIQUE, có category_id, trừ đúng ví)."""
+        import base64
+        import io
+        from PIL import Image
+        from modules.database import AuditLog, Transaction, Wallet, session_scope
+
+        # Tạo ảnh JPEG hợp lệ nhỏ trong bộ nhớ
+        buf = io.BytesIO()
+        Image.new("RGB", (200, 100), color=(255, 255, 255)).save(buf, format="JPEG")
+        jpeg_bytes = buf.getvalue()
+        b64_data_url = "data:image/jpeg;base64," + base64.b64encode(jpeg_bytes).decode("ascii")
+
+        fake_ocr_result = {
+            "merchant": "Highlands Coffee",
+            "total_amount": 95000,
+            "timestamp": "2026-10-26T14:30:00",
+            "category": "Ăn uống & Cà phê ngoài",
+            "items": [
+                {"name": "Phin Sữa Đá", "quantity": 1, "unit_price": 45000, "amount": 45000, "category": "Ăn uống & Cà phê ngoài"},
+                {"name": "Trà Sen Vàng", "quantity": 1, "unit_price": 50000, "amount": 50000, "category": "Ăn uống & Cà phê ngoài"},
+            ],
+            "confidence": 0.96,
+            "source": "gemini_vision (gemini-3.5-flash-lite)",
+            "warnings": [],
+        }
+
+        wallet_id = "W_OB_VCB_1028475938"
+        with session_scope() as db:
+            orig_bal = db.query(Wallet).filter_by(id=wallet_id).first().current_balance
+
+        created_ref = None
+        app.config["TESTING"] = True
+        try:
+            with app.test_client() as client:
+                _login_demo_session(client)
+
+                # 1. GET /add-transaction render đủ ví & danh mục động
+                page = client.get("/add-transaction?mode=ocr")
+                self.assertEqual(page.status_code, 200)
+                page_html = page.data.decode("utf-8")
+                self.assertIn("Vietcombank · 5938", page_html)
+                self.assertIn("OCR_CATEGORIES", page_html)
+                m_cats = re.search(r"const OCR_CATEGORIES = (\[.*?\]);", page_html)
+                self.assertIsNotNone(m_cats)
+                rendered_cats = json.loads(m_cats.group(1))
+                self.assertIn("Ăn uống & Cà phê ngoài", rendered_cats)
+
+                # 2. POST /api/ocr/camera-capture với base64 lỗi -> HTTP 400 JSON (KHÔNG crash NameError)
+                bad_cam = client.post("/api/ocr/camera-capture", json={"image": "not-valid-base64!!!"})
+                self.assertEqual(bad_cam.status_code, 400)
+                self.assertFalse(bad_cam.get_json()["ok"])
+
+                # 3. POST /api/ocr/scan-receipt với blob + mock scan_with_fallback
+                with patch("app.scan_with_fallback", return_value=fake_ocr_result):
+                    scan_res = client.post(
+                        "/api/ocr/scan-receipt",
+                        data={"receipt": (io.BytesIO(jpeg_bytes), "blob", "image/jpeg")},
+                        content_type="multipart/form-data",
+                    )
+                    self.assertEqual(scan_res.status_code, 200)
+                    scan_json = scan_res.get_json()
+                    self.assertTrue(scan_json["ok"])
+                    self.assertEqual(scan_json["data"]["total_amount"], 95000)
+
+                    # 4. POST /api/ocr/camera-capture với ảnh Base64 hợp lệ
+                    cam_res = client.post("/api/ocr/camera-capture", json={"image": b64_data_url})
+                    self.assertEqual(cam_res.status_code, 200)
+                    self.assertTrue(cam_res.get_json()["ok"])
+
+                # 5. POST /api/ocr/confirm-receipt lưu 2 món cùng lúc -> kiểm tra UNIQUE ref, category_id & trừ ví
+                confirm_res = client.post("/api/ocr/confirm-receipt", json={
+                    "merchant": "Highlands Coffee",
+                    "timestamp": "2026-10-26T14:30",
+                    "wallet": "Vietcombank · 5938",
+                    "wallet_id": wallet_id,
+                    "items": [
+                        {"name": "Phin Sữa Đá", "quantity": 1, "unit_price": 45000, "amount": 45000, "category": "Cà phê"},
+                        {"name": "Trà Sen Vàng", "quantity": 1, "unit_price": 50000, "amount": 50000, "category": "Ăn uống & Cà phê ngoài"},
+                    ],
+                })
+                self.assertEqual(confirm_res.status_code, 200)
+                cjson = confirm_res.get_json()
+                self.assertTrue(cjson["success"])
+                self.assertEqual(cjson["transaction_count"], 2)
+                self.assertEqual(cjson["total_amount"], 95000)
+                self.assertEqual(cjson["wallet_balance"], orig_bal - 95000)
+                created_ref = cjson["reference_code"]
+
+                # Kiểm tra trực tiếp trong SQLite
+                with session_scope() as db:
+                    saved_txns = db.query(Transaction).filter(
+                        Transaction.source == "OCR",
+                        Transaction.reference_code.like(f"{created_ref}%"),
+                    ).all()
+                    self.assertEqual(len(saved_txns), 2)
+                    for t in saved_txns:
+                        self.assertEqual(t.wallet_id, wallet_id)
+                        self.assertIsNotNone(t.category_id, "OCR transaction must have valid category_id")
+                    w_after = db.query(Wallet).filter_by(id=wallet_id).first()
+                    self.assertEqual(w_after.current_balance, orig_bal - 95000)
+        finally:
+            # Rollback sạch để giữ nguyên trạng thái baseline 35 giao dịch
+            with session_scope() as db:
+                if created_ref:
+                    db.query(Transaction).filter(Transaction.reference_code.like(f"{created_ref}%")).delete(synchronize_session=False)
+                    db.query(AuditLog).filter(AuditLog.target.like(f"%{created_ref}%")).delete(synchronize_session=False)
+                db.query(AuditLog).filter(AuditLog.action.in_(["Quét hóa đơn AI OCR", "Quét hóa đơn từ camera (AI OCR)"])).delete(synchronize_session=False)
+                w_row = db.query(Wallet).filter_by(id=wallet_id).first()
+                if w_row:
+                    w_row.current_balance = orig_bal
+
+    def test_18_open_banking_connect_preserves_existing_wallets_and_consent_enforcement(self):
+        """Kiểm chứng connect Open Banking không xóa ví cũ, bật/tắt scope & chặn sync khi revoke."""
+        from modules.database import User, Wallet, BankConsent, AuditLog, session_scope
+        from modules.auth import get_user_by_id, sanitize_user
+
+        with session_scope() as db:
+            orig_wallets = {
+                w.id: (w.connection_status, w.current_balance, w.consent_id)
+                for w in db.query(Wallet).filter_by(user_id="usr_001").all()
+            }
+            orig_consents = {
+                c.consent_id: (c.status, c.scopes, c.expires_at)
+                for c in db.query(BankConsent).filter_by(user_id="usr_001").all()
+            }
+
+        created_wallet_id = None
+        created_consent_id = None
+        try:
+            with app.test_client() as client:
+                with client.session_transaction() as sess:
+                    sess['user'] = sanitize_user(get_user_by_id("usr_001"))
+
+                # 1. Liên kết thêm BIDV -> không được archive 3 ví cũ
+                res = client.post("/api/open-banking/connect", json={
+                    "bank_id": "BIDV",
+                    "consent_confirmed": True,
+                    "scopes": ["read_balance", "read_transactions", "analyze_ai"],
+                })
+                self.assertEqual(res.status_code, 200)
+                data = res.get_json()
+                self.assertTrue(data["success"])
+                created_wallet_id = data["wallet"]["id"]
+                created_consent_id = data["consent"]["consent_id"]
+
+                with session_scope() as db:
+                    for wid in orig_wallets:
+                        w = db.query(Wallet).filter_by(id=wid).first()
+                        self.assertIsNotNone(w)
+                        self.assertNotEqual(w.connection_status, "ARCHIVED", "Connect must NOT archive existing wallets!")
+
+                # 2. Tắt scope read_balance -> GET /api/wallets phải ẩn số dư ví vừa tạo
+                r_toggle = client.post("/api/consent/toggle-scope", json={
+                    "consent_id": created_consent_id,
+                    "scope": "read_balance",
+                    "enabled": False,
+                })
+                self.assertEqual(r_toggle.status_code, 200)
+                r_wallets = client.get("/api/wallets")
+                w_match = next(w for w in r_wallets.get_json()["wallets"] if w["id"] == created_wallet_id)
+                self.assertTrue(w_match.get("balanceHidden"))
+                self.assertIsNone(w_match.get("currentBalance"))
+
+                # 3. Unknown consent ID phải trả 404
+                r_404 = client.post("/api/consent/revoke", json={"consent_id": "CONSENT_NOT_EXIST"})
+                self.assertEqual(r_404.status_code, 404)
+
+                # 4. Revoke consent -> /api/sync-bank phải bị chặn (403)
+                r_rev = client.post("/api/consent/revoke", json={"consent_id": created_consent_id})
+                self.assertEqual(r_rev.status_code, 200)
+                r_sync = client.post("/api/sync-bank", json={"bank": "BIDV"})
+                self.assertEqual(r_sync.status_code, 403)
+        finally:
+            with session_scope() as db:
+                if created_wallet_id:
+                    db.query(Wallet).filter_by(id=created_wallet_id).delete(synchronize_session=False)
+                if created_consent_id:
+                    db.query(BankConsent).filter_by(consent_id=created_consent_id).delete(synchronize_session=False)
+                for wid, (st, bal, cid) in orig_wallets.items():
+                    w = db.query(Wallet).filter_by(id=wid).first()
+                    if w:
+                        w.connection_status = st
+                        w.current_balance = bal
+                        w.consent_id = cid
+                for cid, (st, sc, exp) in orig_consents.items():
+                    c = db.query(BankConsent).filter_by(consent_id=cid).first()
+                    if c:
+                        c.status = st
+                        c.scopes = sc
+                        c.expires_at = exp
+                db.query(AuditLog).filter(AuditLog.target.like("%BIDV%")).delete(synchronize_session=False)
+
+    def test_19_manual_add_transaction_acid_and_float_amount_parser(self):
+        """Kiểm chứng parser tiền không nhân 10x với float và POST /add-transaction ACID (OUTFLOW, INFLOW, TRANSFER)."""
+        from app import _parse_vnd_amount
+        from modules.database import User, Wallet, Transaction, session_scope
+        from modules.auth import get_user_by_id, sanitize_user
+
+        # 1. Parser kiểm chứng không bị lỗi 10x và giữ nguyên dấu âm
+        self.assertEqual(_parse_vnd_amount("50000.0"), 50000)
+        self.assertEqual(_parse_vnd_amount(50000.0), 50000)
+        self.assertEqual(_parse_vnd_amount("1.500.000"), 1500000)
+        self.assertEqual(_parse_vnd_amount("-500000"), -500000)
+
+        with session_scope() as db:
+            u = db.query(User).filter_by(id="usr_001").first()
+            orig_ru = int(u.round_up_accumulated or 0)
+            vcb = db.query(Wallet).filter(Wallet.user_id == "usr_001", Wallet.provider_code == "VCB").first()
+            vcb_id = vcb.id
+            vcb_name = vcb.wallet_name
+            orig_bal = int(vcb.current_balance)
+            orig_txn_ids = {t.id for t in db.query(Transaction.id).filter_by(wallet_id=vcb_id).all()}
+
+        try:
+            with app.test_client() as client:
+                with client.session_transaction() as sess:
+                    sess['user'] = sanitize_user(get_user_by_id("usr_001"))
+
+                # OUTFLOW 43,000đ -> trừ ví 43,000đ và tăng round_up (+7,000đ với bước 10,000đ)
+                r1 = client.post("/add-transaction", data={
+                    "type": "OUTFLOW",
+                    "amount": "43000",
+                    "category": "Cà phê",
+                    "bank": vcb_name,
+                    "note": "TEST_MANUAL_COFFEE",
+                    "date": "2026-10-26",
+                })
+                self.assertEqual(r1.status_code, 302)
+
+                # TRANSFER 100,000đ -> không crash CheckConstraint
+                r2 = client.post("/add-transaction", data={
+                    "type": "TRANSFER",
+                    "amount": "100000",
+                    "category": "Khác",
+                    "bank": vcb_name,
+                    "note": "TEST_MANUAL_TRANSFER",
+                    "date": "2026-10-26",
+                })
+                self.assertEqual(r2.status_code, 302)
+
+                # INFLOW 200,000đ -> cộng ví 200,000đ
+                r3 = client.post("/add-transaction", data={
+                    "type": "INFLOW",
+                    "amount": "200000",
+                    "category": "Tiền thưởng",
+                    "bank": vcb_name,
+                    "note": "TEST_MANUAL_BONUS",
+                    "date": "2026-10-26",
+                })
+                self.assertEqual(r3.status_code, 302)
+
+                with session_scope() as db:
+                    new_txns = db.query(Transaction).filter(
+                        Transaction.wallet_id == vcb_id,
+                        ~Transaction.id.in_(orig_txn_ids),
+                    ).all()
+                    self.assertEqual(len(new_txns), 3)
+                    for nt in new_txns:
+                        self.assertIsNotNone(nt.category_id)
+                        self.assertEqual(nt.wallet_id, vcb_id)
+                    vcb_after = db.query(Wallet).filter_by(id=vcb_id).first()
+                    self.assertEqual(vcb_after.current_balance, orig_bal - 43000 - 100000 + 200000)
+                    u_after = db.query(User).filter_by(id="usr_001").first()
+                    self.assertEqual(u_after.round_up_accumulated, orig_ru + 7000)
+        finally:
+            with session_scope() as db:
+                db.query(Transaction).filter(
+                    Transaction.wallet_id == vcb_id,
+                    ~Transaction.id.in_(orig_txn_ids),
+                ).delete(synchronize_session=False)
+                vcb_row = db.query(Wallet).filter_by(id=vcb_id).first()
+                if vcb_row:
+                    vcb_row.current_balance = orig_bal
+                u_row = db.query(User).filter_by(id="usr_001").first()
+                if u_row:
+                    u_row.round_up_accumulated = orig_ru
+
+    def test_20_credit_scoring_edge_cases_and_card_delete(self):
+        """Kiểm chứng sửa lỗi tín dụng: 0% APR, 0% loan interest, thu nhập 0đ DTI=0, tách INSTALLMENT & DELETE card."""
+        from modules.credit_scoring import compute_cashflow_credit_score, simulate_loan, analyze_credit_cards
+        from modules.database import CreditAccount, session_scope
+        from modules.auth import get_user_by_id, sanitize_user
+
+        # 1. 0% APR phải giữ nguyên 0% và INSTALLMENT không tính vào utilization thẻ tín dụng
+        cards_res = analyze_credit_cards([
+            {"id": "c_zero", "account_name": "Thẻ 0%", "account_type": "CREDIT_CARD", "credit_limit": 20_000_000, "current_debt": 2_000_000, "interest_rate_apr": 0},
+            {"id": "c_inst", "account_name": "Trả góp Laptop", "account_type": "INSTALLMENT", "credit_limit": 15_000_000, "current_debt": 12_000_000, "interest_rate_apr": 0},
+        ])
+        zero_card = next(c for c in cards_res["cards"] if c["id"] == "c_zero")
+        self.assertEqual(zero_card["apr"], 0.0)
+        self.assertEqual(zero_card["scenario_min"]["total_interest"], 0)
+        self.assertAlmostEqual(cards_res["totals"]["utilization"], 10.0, places=1)
+
+        # 2. Vay 0% lãi suất -> total_interest == 0 (không bao giờ âm)
+        sim = simulate_loan(principal=10_000_000, months=12, annual_rate=0, monthly_income=18_000_000)
+        self.assertEqual(sim["total_interest"], 0)
+
+        # 3. Thu nhập = 0 -> điểm DTI phải = 0 (không tặng 100%)
+        zero_inc_profile = compute_cashflow_credit_score([], monthly_income=0, credit_accounts=[])
+        dti_cmp = next(c for c in zero_inc_profile["components"] if c["key"] == "dti")
+        self.assertEqual(dti_cmp["percent"], 0.0)
+
+        # 4. Tạo & DELETE /api/credit/cards/<id>
+        created_card_id = None
+        try:
+            with app.test_client() as client:
+                with client.session_transaction() as sess:
+                    sess['user'] = sanitize_user(get_user_by_id("usr_001"))
+                r_add = client.post("/api/credit/cards", json={
+                    "name": "Test Delete Card",
+                    "type": "CREDIT_CARD",
+                    "limit": 10000000,
+                    "debt": 0,
+                    "apr": 0,
+                })
+                self.assertEqual(r_add.status_code, 200)
+                created_card_id = r_add.get_json()["id"]
+
+                r_del = client.delete(f"/api/credit/cards/{created_card_id}")
+                self.assertEqual(r_del.status_code, 200)
+                self.assertTrue(r_del.get_json()["success"])
+                with session_scope() as db:
+                    row = db.query(CreditAccount).filter_by(id=created_card_id).first()
+                    self.assertEqual(row.status, "CLOSED")
+        finally:
+            if created_card_id:
+                with session_scope() as db:
+                    db.query(CreditAccount).filter_by(id=created_card_id).delete(synchronize_session=False)
+
+    def test_21_round_up_config_target_goal_and_pis_ui_presence(self):
+        """Kiểm chứng cập nhật/xóa target_goal_id Round-up và trang /goals có đủ hàm confirmPISPayment/cancelPISPayment."""
+        from modules.database import User, SavingsGoal, session_scope
+        from modules.auth import get_user_by_id, sanitize_user
+
+        with session_scope() as db:
+            u = db.query(User).filter_by(id="usr_001").first()
+            orig_state = (u.round_up_enabled, u.round_up_step, u.round_up_goal_id)
+            g = db.query(SavingsGoal).filter_by(user_id="usr_001").first()
+            sample_gid = g.id if g else None
+
+        try:
+            with app.test_client() as client:
+                with client.session_transaction() as sess:
+                    sess['user'] = sanitize_user(get_user_by_id("usr_001"))
+
+                if sample_gid:
+                    r1 = client.post("/api/user/round-up/config", json={
+                        "enabled": True,
+                        "step": 50000,
+                        "target_goal_id": sample_gid,
+                    })
+                    self.assertEqual(r1.status_code, 200)
+                    self.assertEqual(r1.get_json()["round_up"]["target_goal_id"], sample_gid)
+
+                    r2 = client.post("/api/user/round-up/config", json={
+                        "enabled": True,
+                        "step": 10000,
+                        "target_goal_id": None,
+                    })
+                    self.assertEqual(r2.status_code, 200)
+                    self.assertIsNone(r2.get_json()["round_up"]["target_goal_id"])
+
+                rg = client.get("/goals")
+                self.assertEqual(rg.status_code, 200)
+                html = rg.get_data(as_text=True)
+                self.assertIn("async function confirmPISPayment()", html)
+                self.assertIn("function cancelPISPayment()", html)
+                self.assertIn("saveRoundUpConfig()", html)
+        finally:
+            with session_scope() as db:
+                u = db.query(User).filter_by(id="usr_001").first()
+                if u:
+                    u.round_up_enabled, u.round_up_step, u.round_up_goal_id = orig_state
+
+    def test_22_admin_privilege_revocation_and_security_guards(self):
+        """Kiểm chứng thu hồi quyền Admin có hiệu lực ngay, bảo vệ /api/ai/categorize, /qr & ẩn widget khi chưa login."""
+        from modules.auth import get_user_by_id, sanitize_user
+
+        with app.test_client() as client:
+            # 1. Chưa đăng nhập -> /api/ai/categorize trả 401, /qr chuyển hướng login, /login không có chatbot FAB
+            r_ai = client.post("/api/ai/categorize", json={"description": "Highlands 45k"})
+            self.assertEqual(r_ai.status_code, 401)
+            r_qr = client.get("/qr")
+            self.assertEqual(r_qr.status_code, 302)
+            r_login = client.get("/login")
+            login_html = r_login.get_data(as_text=True)
+            self.assertNotIn('id="chatbot-global-fab"', login_html)
+            self.assertNotIn('id="desktop-demo-panel"', login_html)
+
+            # 2. Giả mạo role='admin' trong session cookie của user thường -> @admin_required phải chặn bằng DB check (403 JSON)
+            spoofed = sanitize_user(get_user_by_id("usr_001"))
+            spoofed["role"] = "admin"
+            with client.session_transaction() as sess:
+                sess["user"] = spoofed
+            r_admin_api = client.post("/admin/api/settings", json={"app_name": "Hacked"})
+            self.assertEqual(r_admin_api.status_code, 403)
+            self.assertFalse(r_admin_api.get_json()["success"])
+
+    def test_23_chatbot_intent_routing_and_pii_masking(self):
+        """Kiểm chứng routing intent Chatbot, không in (STK: None) và mask PII username ngắn + CMND 9 số."""
+        from modules.chatbot_ai import generate_chatbot_response, mask_pii
+        from modules.auth import get_user_by_id, sanitize_user
+        from modules.open_banking import fetch_open_banking_transactions
+        from modules.ai_categorizer import process_all_transactions
+        from modules.health_scoring import compute_financial_health
+
+        user = sanitize_user(get_user_by_id("usr_001"))
+        txns = process_all_transactions(fetch_open_banking_transactions(user_id="usr_001", user_consents=user.get("consents", [])))
+        health = compute_financial_health(txns)
+
+        # 1. Hỏi tiết kiệm có chữ "làm sao / thế nào" -> phải ra lời khuyên tiết kiệm
+        r_save = generate_chatbot_response("Làm sao để tiết kiệm thêm thế nào?", health, user_profile=user)
+        self.assertTrue("tiết kiệm" in r_save.lower() or "kế hoạch" in r_save.lower())
+
+        # 2. Hỏi ngân hàng liên kết -> tuyệt đối không chứa "None"
+        r_bank = generate_chatbot_response("Tài khoản ngân hàng liên kết thế nào?", health, user_profile=user)
+        self.assertNotIn("STK: None", r_bank)
+        self.assertNotIn("•••• None", r_bank)
+
+        # 3. Mask PII: username 4+ ký tự và CMND 9 số có nhãn
+        masked, fields = mask_pii("User minh1234 dùng CMND: 123456789 thanh toán 500,000đ", user_profile={"username": "minh1234"})
+        self.assertNotIn("minh1234", masked)
+        self.assertNotIn("123456789", masked)
+        self.assertIn("500,000đ", masked)
+
 
 if __name__ == "__main__":
     unittest.main()

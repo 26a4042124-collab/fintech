@@ -224,7 +224,7 @@
             <p>📋 Nhập đường link thủ công:</p>
             <a href="{{ mobile_url }}" target="_blank">Mở trên điện thoại</a>
             <div class="url-display">{{ mobile_url }}</div>
-            <button class="copy-button" onclick="copyToClipboard('{{ mobile_url }}')">📋 Copy URL</button>
+            <button class="copy-button" data-url="{{ mobile_url }}" onclick="copyToClipboard(this)">📋 Copy URL</button>
         </div>
         
         <!-- Instructions -->
@@ -254,20 +254,46 @@
     </div>
     
     <script>
-        function copyToClipboard(text) {
-            navigator.clipboard.writeText(text).then(() => {
-                const btn = event.target;
+        function copyToClipboard(btn) {
+            const text = (btn && btn.dataset && btn.dataset.url) ? btn.dataset.url : '';
+            if (!text) return;
+
+            const markCopied = () => {
                 const originalText = btn.textContent;
                 btn.textContent = '✅ Đã copy!';
                 btn.classList.add('copied');
-                
                 setTimeout(() => {
                     btn.textContent = originalText;
                     btn.classList.remove('copied');
                 }, 2000);
-            }).catch(() => {
-                alert('Không thể copy, vui lòng thử lại');
-            });
+            };
+
+            if (navigator.clipboard && window.isSecureContext) {
+                navigator.clipboard.writeText(text).then(markCopied).catch(() => fallbackCopy(text, markCopied));
+            } else {
+                fallbackCopy(text, markCopied);
+            }
+        }
+
+        function fallbackCopy(text, onSuccess) {
+            try {
+                const ta = document.createElement('textarea');
+                ta.value = text;
+                ta.style.position = 'fixed';
+                ta.style.opacity = '0';
+                document.body.appendChild(ta);
+                ta.focus();
+                ta.select();
+                const ok = document.execCommand('copy');
+                document.body.removeChild(ta);
+                if (ok) {
+                    onSuccess();
+                } else {
+                    alert('Không thể copy tự động. Bạn vui lòng bôi đen URL ở trên và sao chép thủ công!');
+                }
+            } catch (e) {
+                alert('Không thể copy tự động. Bạn vui lòng bôi đen URL ở trên và sao chép thủ công!');
+            }
         }
     </script>
 </body>

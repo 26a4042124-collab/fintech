@@ -174,7 +174,10 @@ def simulate_min_payment_trap(debt, apr_percent, min_rate=MIN_PAYMENT_RATE,
     Mỗi tháng: nợ += nợ*APR/12; trả = max(5% nợ, floor), tối đa bằng dư nợ.
     """
     debt = _num(debt)
-    apr = _num(apr_percent) or DEFAULT_CARD_APR
+    if apr_percent is None or str(apr_percent).strip() == "":
+        apr = DEFAULT_CARD_APR
+    else:
+        apr = max(0.0, _num(apr_percent, DEFAULT_CARD_APR))
     monthly_rate = apr / 1200
     if debt <= 0:
         return {"months": 0, "total_interest": 0, "total_paid": 0, "never_paid_off": False,
@@ -220,17 +223,31 @@ def analyze_credit_cards(credit_accounts):
         if acc["status"] not in ("ACTIVE", ""):
             continue
 
-        utilization = acc["debt"] / acc["limit"] if acc["limit"] > 0 else 0.0
-        over = utilization > UTILIZATION_WARN
-        min_payment = max(acc["debt"] * MIN_PAYMENT_RATE, MIN_PAYMENT_FLOOR) if acc["debt"] > 0 else 0
-        min_payment = min(min_payment, acc["debt"]) if acc["debt"] > 0 else 0
-
-        trap = simulate_min_payment_trap(acc["debt"], acc["apr"])
+        is_installment = acc["type"] == "INSTALLMENT"
+        utilization = (acc["debt"] / acc["limit"]) if (not is_installment and acc["limit"] > 0) else 0.0
+        over = (not is_installment) and (utilization > UTILIZATION_WARN)
+        if is_installment:
+            min_payment = calculate_emi(acc["debt"], acc["apr"], INSTALLMENT_ASSUMED_MONTHS) if acc["debt"] > 0 else 0
+            emi_total = (acc["debt"] if acc["apr"] == 0 else min_payment * INSTALLMENT_ASSUMED_MONTHS) if acc["debt"] > 0 else 0
+            trap = {
+                "months": INSTALLMENT_ASSUMED_MONTHS if acc["debt"] > 0 else 0,
+                "total_interest": max(0, _round_money(emi_total - acc["debt"])),
+                "total_paid": _round_money(emi_total),
+                "never_paid_off": False,
+                "first_payment": _round_money(min_payment),
+                "apr_used": acc["apr"],
+            }
+        else:
+            min_payment = max(acc["debt"] * MIN_PAYMENT_RATE, MIN_PAYMENT_FLOOR) if acc["debt"] > 0 else 0
+            min_payment = min(min_payment, acc["debt"]) if acc["debt"] > 0 else 0
+            trap = simulate_min_payment_trap(acc["debt"], acc["apr"])
         safe_debt_for_30 = acc["limit"] * UTILIZATION_WARN
         to_pay_down = max(0, acc["debt"] - safe_debt_for_30)
 
         if acc["debt"] <= 0:
-            warning = "Thẻ chưa phát sinh dư nợ."
+            warning = "Khoản vay/thẻ chưa phát sinh dư nợ."
+        elif is_installment:
+            warning = f"Khoản trả góp cố định ~{_round_money(min_payment):,}đ/tháng (kỳ hạn ước tính {INSTALLMENT_ASSUMED_MONTHS} tháng)."
         elif over:
             warning = (f"Bạn đang dùng {utilization*100:.1f}% hạn mức, vượt ngưỡng an toàn 30%. "
                        f"Nên trả bớt ít nhất {_round_money(to_pay_down):,}đ để không bị kéo tụt điểm tín dụng.")
@@ -252,7 +269,7 @@ def analyze_credit_cards(credit_accounts):
             "min_payment": _round_money(min_payment),
             "warning": warning,
             "scenario_min": {
-                "label": "Chỉ trả tối thiểu 5%/tháng",
+                "label": "Trả góp đều hàng tháng" if is_installment else "Chỉ trả tối thiểu 5%/tháng",
                 "months": trap["months"],
                 "never_paid_off": trap["never_paid_off"],
                 "total_interest": trap["total_interest"],
@@ -270,11 +287,13 @@ def analyze_credit_cards(credit_accounts):
         })
 
         total_debt += acc["debt"]
-        total_limit += acc["limit"]
+        if not is_installment:
+            total_limit += acc["limit"]
         total_min_payment += min_payment
         total_trap_interest += trap["total_interest"]
 
-    overall_util = total_debt / total_limit if total_limit > 0 else 0.0
+    revolving_debt = sum(c["debt"] for c in cards if c["type"] != "INSTALLMENT")
+    overall_util = revolving_debt / total_limit if total_limit > 0 else 0.0
     return {
         "cards": cards,
         "totals": {
@@ -422,24 +441,29 @@ def compute_cashflow_credit_score(transactions, monthly_income, credit_accounts=
     # --- Tiêu chí 2: DTI (25%) ---
     accounts = analyze_credit_cards(credit_accounts)
     debt_payment = monthly_debt_obligation(credit_accounts)
-    dti = debt_payment / monthly_income if monthly_income > 0 else 0.0
-    if dti <= DTI_SAFE:
-        dti_pct = 1.0 - 0.2 * (dti / DTI_SAFE)                         # 100% -> 80%
-    elif dti <= DTI_WARN:
-        dti_pct = 0.8 - 0.4 * ((dti - DTI_SAFE) / (DTI_WARN - DTI_SAFE))  # 80% -> 40%
-    else:
-        dti_pct = max(0.0, 0.4 - 0.4 * ((dti - DTI_WARN) / 0.3))        # 40% -> 0%
     util = accounts["totals"]["utilization"] / 100
     util_penalty = 0.0
     if util > UTILIZATION_WARN:
         util_penalty = min(0.4, 0.4 * (util - UTILIZATION_WARN) / 0.7)
-    pct2 = _clamp(dti_pct - util_penalty)
-    if dti > DTI_WARN:
-        dti_state = "quá tải (> 50%)"
-    elif dti > DTI_SAFE:
-        dti_state = "cảnh báo (35%-50%)"
+    if monthly_income <= 0:
+        dti = 1.0 if debt_payment > 0 else 0.0
+        pct2 = 0.0
+        dti_state = "chưa có thu nhập khai báo"
     else:
-        dti_state = "an toàn (< 35%)"
+        dti = debt_payment / monthly_income
+        if dti <= DTI_SAFE:
+            dti_pct = 1.0 - 0.2 * (dti / DTI_SAFE)                         # 100% -> 80%
+        elif dti <= DTI_WARN:
+            dti_pct = 0.8 - 0.4 * ((dti - DTI_SAFE) / (DTI_WARN - DTI_SAFE))  # 80% -> 40%
+        else:
+            dti_pct = max(0.0, 0.4 - 0.4 * ((dti - DTI_WARN) / 0.3))        # 40% -> 0%
+        pct2 = _clamp(dti_pct - util_penalty)
+        if dti > DTI_WARN:
+            dti_state = "quá tải (> 50%)"
+        elif dti > DTI_SAFE:
+            dti_state = "cảnh báo (35%-50%)"
+        else:
+            dti_state = "an toàn (< 35%)"
     note2 = (f"DTI {dti*100:.1f}% - {dti_state}. Trả nợ hàng tháng ước tính {_round_money(debt_payment):,}đ.")
     if util_penalty > 0:
         note2 += f" Dùng {util*100:.1f}% tổng hạn mức thẻ (trên 30%) bị trừ thêm {util_penalty*100:.0f}% điểm tiêu chí."
@@ -474,6 +498,9 @@ def compute_cashflow_credit_score(transactions, monthly_income, credit_accounts=
                  f"= {ratio*100:.0f}% chi tiêu tháng (mục tiêu 40%).")
         if net < 0:
             note4 += " Dòng tiền ròng đang âm."
+    elif has_txn and (stats["avg_savings"] > 0 or stats["avg_income"] > 0):
+        pct4 = 1.0
+        note4 = "Chưa phát sinh chi tiêu ngoài tiết kiệm, đệm dự phòng rất tốt."
     else:
         pct4 = 0.0
         note4 = "Chưa đủ dữ liệu chi tiêu để tính đệm tiết kiệm."
@@ -556,8 +583,12 @@ def simulate_loan(principal, months, annual_rate, monthly_income, existing_month
         raise ValueError("Chưa có thu nhập hợp lệ để tính DTI.")
 
     emi = calculate_emi(principal, annual_rate, months)
-    total_payment = emi * months
-    total_interest = total_payment - principal
+    if annual_rate == 0:
+        total_payment = principal
+        total_interest = 0
+    else:
+        total_payment = emi * months
+        total_interest = max(0, total_payment - principal)
 
     dti_before = existing / monthly_income
     dti_after = (existing + emi) / monthly_income
@@ -588,7 +619,7 @@ def simulate_loan(principal, months, annual_rate, monthly_income, existing_month
         else:
             advice = (f"DTI {dti_after*100:.1f}% vượt ngưỡng 45% hoặc dòng tiền âm - nguy cơ mất khả năng trả nợ. "
                       "Hãy giảm số vay hoặc tích lũy thêm.")
-    elif dti_after >= LOAN_DTI_SAFE or squeezes_savings:
+    elif dti_after > LOAN_DTI_SAFE or squeezes_savings:
         level, verdict = "warning", "Cần cân nhắc - cắt rò rỉ chi tiêu trước"
         advice = ("Khoản vay làm DTI tăng lên mức cảnh báo hoặc ép giảm tiết kiệm. "
                   "Nên cắt các khoản chi bốc đồng/subscription không cần thiết hoặc tích lũy thêm trước khi vay.")

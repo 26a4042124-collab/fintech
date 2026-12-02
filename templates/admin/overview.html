@@ -16,7 +16,7 @@
         </div>
         <div class="kpi-value">{{ total_users }} <span style="font-size: 0.85rem; color: #94a3b8; font-weight: 500;">tài khoản</span></div>
         <div class="kpi-subtext" style="color: #34d399;">
-            <i class="fa-solid fa-arrow-trend-up"></i> +15% so với tháng trước
+            <i class="fa-solid fa-wallet"></i> {{ total_wallets or 0 }} ví đang hoạt động &bull; {{ total_transactions or 0 }} giao dịch
         </div>
     </div>
 
@@ -65,14 +65,14 @@
 
 <!-- Charts Section -->
 <div style="display: grid; grid-template-columns: 2fr 1fr; gap: 1.5rem; margin-bottom: 1.75rem;">
-    <!-- Line Chart: Xu hướng Đăng ký -->
+    <!-- Bar Chart: Phân loại Sự kiện Kiểm toán thực tế -->
     <div class="panel-card" style="margin-bottom: 0;">
         <div class="panel-header">
             <div class="panel-title">
-                <i class="fa-solid fa-chart-line" style="color: #6366f1;"></i>
-                Xu Hướng Đăng Ký Tài Khoản Mới Theo Tháng (2026)
+                <i class="fa-solid fa-chart-column" style="color: #6366f1;"></i>
+                Phân Bổ Hoạt Động Hệ Thống (Audit Breakdown)
             </div>
-            <span style="font-size: 0.75rem; color: #94a3b8;">Dữ liệu hệ thống</span>
+            <span style="font-size: 0.75rem; color: #94a3b8;">Dữ liệu SQLite thực tế</span>
         </div>
         <div style="height: 250px; position: relative;">
             <canvas id="registrationChart"></canvas>
@@ -131,18 +131,18 @@
 
             <div style="display: flex; justify-content: space-between; align-items: center; padding: 0.65rem 0.85rem; background: #0f172a; border-radius: 8px; border: 1px solid var(--admin-border);">
                 <div style="display: flex; align-items: center; gap: 0.65rem;">
-                    <i class="fa-solid fa-memory" style="color: #a78bfa;"></i>
-                    <span style="font-size: 0.82rem; font-weight: 600;">Bộ nhớ tiêu thụ (Memory)</span>
+                    <i class="fa-solid fa-database" style="color: #a78bfa;"></i>
+                    <span style="font-size: 0.82rem; font-weight: 600;">Cơ sở dữ liệu SQLite (finlab.db)</span>
                 </div>
-                <span style="font-size: 0.8rem; color: #ffffff; font-weight: 700;">28.4 MB (Tối ưu)</span>
+                <span style="font-size: 0.8rem; color: #ffffff; font-weight: 700;">{{ db_size_label or '0 KB' }} ({{ total_transactions or 0 }} GD)</span>
             </div>
 
             <div style="display: flex; justify-content: space-between; align-items: center; padding: 0.65rem 0.85rem; background: #0f172a; border-radius: 8px; border: 1px solid var(--admin-border);">
                 <div style="display: flex; align-items: center; gap: 0.65rem;">
                     <i class="fa-solid fa-network-wired" style="color: #34d399;"></i>
-                    <span style="font-size: 0.82rem; font-weight: 600;">Open Banking Gateway (AIS)</span>
+                    <span style="font-size: 0.82rem; font-weight: 600;">Open Banking Consents (AIS/PIS)</span>
                 </div>
-                <span style="font-size: 0.8rem; color: #34d399; font-weight: 700;">3/3 Bank APIs Sẵn sàng</span>
+                <span style="font-size: 0.8rem; color: #34d399; font-weight: 700;">{{ total_consents_active or 0 }} ủy quyền đang hoạt động</span>
             </div>
 
             <div style="display: flex; justify-content: space-between; align-items: center; padding: 0.65rem 0.85rem; background: #0f172a; border-radius: 8px; border: 1px solid var(--admin-border);">
@@ -212,25 +212,22 @@
     const bankDistData = {{ bank_counts | tojson }};
     const activeCount = {{ active_users }};
     const lockedCount = {{ locked_users }};
+    const eventBreakdown = {{ (event_breakdown or {'labels': [], 'counts': []}) | tojson }};
 
     document.addEventListener('DOMContentLoaded', () => {
-        // 1. Line Chart: Xu hướng Đăng ký
+        // 1. Bar Chart: Phân loại sự kiện hệ thống thực tế từ Audit Logs
         const ctxReg = document.getElementById('registrationChart');
         if (ctxReg) {
             new Chart(ctxReg, {
-                type: 'line',
+                type: 'bar',
                 data: {
-                    labels: ['T5/2026', 'T6/2026', 'T7/2026', 'T8/2026', 'T9/2026', 'T10/2026'],
+                    labels: eventBreakdown.labels,
                     datasets: [{
-                        label: 'Số tài khoản mới',
-                        data: [1, 2, 2, 3, 3, {{ total_users }}],
-                        borderColor: '#6366f1',
-                        backgroundColor: 'rgba(99, 102, 241, 0.1)',
-                        fill: true,
-                        tension: 0.4,
-                        borderWidth: 3,
-                        pointBackgroundColor: '#818cf8',
-                        pointRadius: 4
+                        label: 'Số sự kiện',
+                        data: eventBreakdown.counts,
+                        backgroundColor: ['#6366f1', '#10b981', '#f59e0b', '#3b82f6'],
+                        borderRadius: 6,
+                        maxBarThickness: 44
                     }]
                 },
                 options: {
@@ -240,7 +237,7 @@
                     scales: {
                         y: {
                             beginAtZero: true,
-                            ticks: { stepSize: 1, color: '#94a3b8' },
+                            ticks: { precision: 0, color: '#94a3b8' },
                             grid: { color: '#1f293d' }
                         },
                         x: {

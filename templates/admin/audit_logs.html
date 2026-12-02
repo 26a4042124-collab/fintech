@@ -31,11 +31,12 @@
 
         <select id="log-action-filter" class="form-control-admin" style="min-width: 180px;">
             <option value="ALL">Tất cả hành động</option>
-            <option value="USER_LOGIN">Đăng nhập User</option>
-            <option value="ADMIN_LOGIN">Đăng nhập Admin</option>
+            <option value="Đăng nhập User">Đăng nhập User</option>
+            <option value="Đăng nhập Admin">Đăng nhập Admin</option>
             <option value="Khóa tài khoản">Khóa tài khoản</option>
             <option value="Mở khóa tài khoản">Mở khóa tài khoản</option>
             <option value="Thay đổi vai trò">Thay đổi vai trò (Role)</option>
+            <option value="Đặt lại mật khẩu">Đặt lại mật khẩu</option>
             <option value="Thêm danh mục">Thêm danh mục</option>
             <option value="Chỉnh sửa danh mục">Chỉnh sửa danh mục</option>
             <option value="Ẩn danh mục">Ẩn danh mục</option>
@@ -95,7 +96,7 @@
 
     <div style="margin-top: 1rem; font-size: 0.78rem; color: #64748b; display: flex; justify-content: space-between;">
         <span>Hiển thị <strong id="log-count-display">{{ logs|length }}</strong> bản ghi kiểm toán gần nhất</span>
-        <span>Mã hóa bảo vệ toàn vẹn: SHA-256 Checksum</span>
+        <span>Lưu trữ toàn vẹn: SQLite ACID Audit Trail</span>
     </div>
 </div>
 {% endblock %}

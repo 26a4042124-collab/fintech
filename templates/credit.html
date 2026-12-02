@@ -3,7 +3,7 @@
 
 {% macro vnd(n) %}{{ '{:,.0f}'.format((n or 0)|float).replace(',', '.') }}đ{% endmacro %}
 {% macro dec(n) %}{{ ((n or 0)|float)|string|replace('.', ',') }}{% endmacro %}
-{% macro trieu(n) %}{{ '{:,.1f}'.format(((n or 0)|float) / 1000000).replace('.', ',') }} triệu{% endmacro %}
+{% macro trieu(n) %}{% set val = (n or 0)|float %}{% if val < 100000 %}{{ '{:,.0f}'.format(val).replace(',', '.') }}đ{% else %}{{ '{:,.1f}'.format(val / 1000000).replace('.', ',') }} triệu{% endif %}{% endmacro %}
 
 {% block body %}
 {% set active_page = 'credit' %}
@@ -107,10 +107,18 @@
       {% set ucolor = '#16A34A' if card.level == 'safe' else ('#F59E0B' if card.level == 'warning' else '#DC2626') %}
       <div class="cr-card">
         <div class="cr-card-head">
-          <div class="cr-card-name">{{ card.name }}</div>
-          <button class="cr-edit" onclick='openCardModal({{ card|tojson }})' title="Cập nhật nợ">
-            <i class="fa-solid fa-pen"></i>
-          </button>
+          <div class="cr-card-name">
+            {{ card.name }}
+            {% if card.type == 'INSTALLMENT' %}<span style="font-size:10px;background:#EFF6FF;color:#2563EB;padding:2px 7px;border-radius:99px;font-weight:700;margin-left:4px;">Trả góp</span>{% endif %}
+          </div>
+          <div style="display:flex;gap:6px;flex-shrink:0;">
+            <button class="cr-edit" onclick='openCardModal({{ card|tojson }})' title="Cập nhật nợ">
+              <i class="fa-solid fa-pen"></i>
+            </button>
+            <button class="cr-edit" style="color:#DC2626;border-color:rgba(220,38,38,0.25);" data-card-id="{{ card.id }}" data-card-name="{{ card.name }}" onclick="deleteCard(this.dataset.cardId, this.dataset.cardName)" title="Đóng / xóa thẻ">
+              <i class="fa-solid fa-trash"></i>
+            </button>
+          </div>
         </div>
 
         <div class="cr-card-debt">{{ vnd(card.debt) }} <small>/ {{ vnd(card.limit) }}</small></div>
@@ -123,7 +131,7 @@
           {{ dec(card.utilization) }}% hạn mức · {% if card.over_threshold %}Vượt ngưỡng 30%{% else %}An toàn{% endif %}
         </div>
 
-        {% if card.debt > 0 %}
+        {% if card.debt > 0 and card.type != 'INSTALLMENT' %}
         <div class="cr-compare">
           <div class="cr-opt cr-opt-bad">
             <div class="cr-opt-label">Chỉ trả tối thiểu 5%</div>
@@ -150,6 +158,10 @@
             Đến hạn ngày {{ card.due_day }}{% if card.statement_day %}, sao kê ngày {{ card.statement_day }}{% endif %}.
           </p>
         </details>
+        {% elif card.debt > 0 and card.type == 'INSTALLMENT' %}
+        <div style="margin-top:10px;font-size:12px;color:var(--text-secondary);background:#F8FAFC;border:1px solid var(--border);border-radius:12px;padding:10px 12px;">
+          <i class="fa-solid fa-circle-info" style="color:#2563EB;"></i> Khoản trả góp định kỳ (lãi suất {{ dec(card.apr) }}%/năm). Không tính vào tỷ lệ dùng hạn mức thẻ tín dụng quay vòng.
+        </div>
         {% endif %}
       </div>
       {% endfor %}
@@ -475,6 +487,8 @@
           due_day: document.getElementById('card-due').value
         })
       });
+      const ct = (res.headers.get('content-type') || '').toLowerCase();
+      if (!ct.includes('application/json')) { toast('Phiên đăng nhập đã hết hạn!', 'error'); return; }
       const data = await res.json();
       if (!res.ok || !data.success) { toast(data.message || 'Không lưu được thẻ.', 'error'); return; }
       const diff = data.score_after - data.score_before;
@@ -485,6 +499,21 @@
       toast('Lỗi kết nối, vui lòng thử lại.', 'error');
     } finally {
       btn.disabled = false;
+    }
+  }
+
+  async function deleteCard(cardId, cardName) {
+    if (!confirm(`Bạn có chắc muốn đóng / xóa thẻ "${cardName}" khỏi hồ sơ tín dụng?`)) return;
+    try {
+      const res = await fetch(`/api/credit/cards/${encodeURIComponent(cardId)}`, { method: 'DELETE' });
+      const ct = (res.headers.get('content-type') || '').toLowerCase();
+      if (!ct.includes('application/json')) { toast('Phiên đăng nhập đã hết hạn!', 'error'); return; }
+      const data = await res.json();
+      if (!res.ok || !data.success) { toast(data.message || 'Không thể xóa thẻ.', 'error'); return; }
+      toast(data.message || 'Đã đóng thẻ thành công!', 'success');
+      setTimeout(() => location.reload(), 900);
+    } catch (e) {
+      toast('Lỗi kết nối, vui lòng thử lại.', 'error');
     }
   }
 </script>

@@ -154,19 +154,21 @@ def scan_receipt_easyocr(image_bytes: bytes, categories: Optional[List[str]] = N
         logger.info("Bắt đầu OCR bằng EasyOCR...")
         result = reader.readtext(img_array, detail=1)
         
-        # Parse kết quả
-        extracted_text = ""
+        # Parse kết quả (giữ xuống dòng để parser tách đúng merchant & từng món)
+        extracted_lines = []
         for detection in result:
             text = detection[1]
             confidence = detection[2]
             if confidence > 0.3:  # Chỉ lấy text có confidence > 30%
-                extracted_text += text + " "
+                extracted_lines.append(text.strip())
+        extracted_text = "\n".join(extracted_lines)
         
         logger.info(f"OCR text: {extracted_text[:200]}...")
         
         # Parse dữ liệu từ text
-        parsed = _parse_receipt_text(extracted_text, categories)
-        parsed['source'] = 'easyocr'
+        from .simple_ocr import parse_receipt_text
+        parsed = parse_receipt_text(extracted_text, categories)
+        parsed['source'] = 'easyocr_local'
         
         return parsed
         

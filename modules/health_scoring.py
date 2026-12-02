@@ -1,6 +1,17 @@
 import math
 from datetime import datetime, timedelta
 
+
+def _parse_ts(ts_str):
+    """Parse cả định dạng 'YYYY-MM-DD HH:MM:SS' lẫn ISO-8601 'YYYY-MM-DDTHH:MM:SS'."""
+    if not ts_str:
+        return None
+    try:
+        return datetime.fromisoformat(str(ts_str).strip().replace("Z", "+00:00")[:19])
+    except Exception:
+        return None
+
+
 def detect_subscription_periodicity(transactions):
     """
     Thuat toan nhan dien chu ky lap dinh ky 30 ngay (+-2 ngay) theo chuan nghien cuu:
@@ -34,8 +45,10 @@ def detect_subscription_periodicity(transactions):
         if len(tx_list_sorted) >= 2:
             for i in range(len(tx_list_sorted) - 1):
                 try:
-                    t1 = datetime.strptime(tx_list_sorted[i]["timestamp"][:19], "%Y-%m-%d %H:%M:%S")
-                    t2 = datetime.strptime(tx_list_sorted[i+1]["timestamp"][:19], "%Y-%m-%d %H:%M:%S")
+                    t1 = _parse_ts(tx_list_sorted[i].get("timestamp"))
+                    t2 = _parse_ts(tx_list_sorted[i+1].get("timestamp"))
+                    if not t1 or not t2:
+                        continue
                     diff_days = (t2 - t1).days
                     amt1 = tx_list_sorted[i].get("amount", 0)
                     amt2 = tx_list_sorted[i+1].get("amount", 0)
@@ -49,8 +62,8 @@ def detect_subscription_periodicity(transactions):
 
         latest_tx = tx_list_sorted[-1]
         try:
-            latest_dt = datetime.strptime(latest_tx["timestamp"][:19], "%Y-%m-%d %H:%M:%S")
-            next_date = (latest_dt + timedelta(days=30)).strftime("%d/%m/%Y")
+            latest_dt = _parse_ts(latest_tx.get("timestamp"))
+            next_date = (latest_dt + timedelta(days=30)).strftime("%d/%m/%Y") if latest_dt else "Thang tiep theo"
         except Exception:
             next_date = "Thang tiep theo"
 
@@ -92,9 +105,8 @@ def detect_internal_transfers(transactions):
     for out_t in outflows:
         desc_out = (out_t.get("description") or "").upper()
         amt_out = out_t.get("amount", 0)
-        try:
-            ts_out = datetime.strptime(out_t["timestamp"][:19], "%Y-%m-%d %H:%M:%S")
-        except Exception:
+        ts_out = _parse_ts(out_t.get("timestamp"))
+        if not ts_out:
             continue
 
         for in_t in inflows:
@@ -103,19 +115,19 @@ def detect_internal_transfers(transactions):
 
             desc_in = (in_t.get("description") or "").upper()
             amt_in = in_t.get("amount", 0)
-            try:
-                ts_in = datetime.strptime(in_t["timestamp"][:19], "%Y-%m-%d %H:%M:%S")
-            except Exception:
+            ts_in = _parse_ts(in_t.get("timestamp"))
+            if not ts_in:
                 continue
 
             if amt_out == amt_in:
                 diff_minutes = abs((ts_in - ts_out).total_seconds()) / 60.0
                 if diff_minutes <= 120:
                     has_kw = any(w in desc_out or w in desc_in for w in [
-                        "NOI BO", "CHUYEN TIEN", "CHUYEN KHOAN", "NAP TIEN", "VI MO", "TU VCB", "SANG TCB", "SANG MB"
-                    ])
+                        "NOI BO", "NỘI BỘ", "CHUYEN TIEN", "CHUYỂN TIỀN", "CHUYEN KHOAN",
+                        "NAP TIEN", "NẠP TIỀN", "VI MO", "TU VCB", "SANG TCB", "SANG MB"
+                    ]) or str(out_t.get("id") or "").startswith("TRANSFER_")
                     different_banks = out_t.get("bank") != in_t.get("bank")
-                    if has_kw or different_banks:
+                    if has_kw and (different_banks or diff_minutes <= 5):
                         matched_pairs.append({
                             "outflow_id": out_t.get("id"),
                             "outflow_bank": out_t.get("bank"),
@@ -212,11 +224,26 @@ def compute_financial_health(
     monthly_round_up_total = 0
     round_up_history = []
     
+    # Nhận diện & loại trừ giao dịch chuyển tiền nội bộ giữa các ví khỏi tổng chi tiêu
+    detected_transfers = detect_internal_transfers(enriched_transactions)
+    internal_outflow_ids = {p["outflow_id"] for p in detected_transfers if p.get("outflow_id")}
+
+    # Nếu dữ liệu có nhiều tháng, chọn tháng mới nhất để tính chỉ số tháng chuẩn xác
+    ym_set = {str(t.get("timestamp") or "")[:7] for t in enriched_transactions if len(str(t.get("timestamp") or "")) >= 7}
+    latest_ym = max(ym_set) if ym_set else None
+    scoped_txns = (
+        [t for t in enriched_transactions if str(t.get("timestamp") or "")[:7] == latest_ym]
+        if len(ym_set) > 1 and latest_ym
+        else enriched_transactions
+    )
+
     # Theo dõi ngày giao dịch để tính Burn Rate dòng tiền
     txn_days = []
     
-    for t in enriched_transactions:
-        ts_str = t.get("timestamp", "")
+    for t in scoped_txns:
+        if t.get("is_internal_transfer") or t.get("id") in internal_outflow_ids or str(t.get("id") or "").startswith("TRANSFER_"):
+            continue
+        ts_str = str(t.get("timestamp") or "")
         if len(ts_str) >= 10:
             try:
                 txn_days.append(int(ts_str[8:10]))
@@ -460,22 +487,37 @@ def compute_financial_health(
     # ======================================================================
     # PHÁC ĐỒ HÀNH ĐỘNG DỰA TRÊN TỶ LỆ TÙY CHỌN & CÁC CẢNH BÁO MỚI
     # ======================================================================
-    recommendations = [
-        f"Mục tiêu tiết kiệm tùy chọn {bench_savings}% thu nhập: {target_savings:,.0f} VNĐ. "
-        f"Thực tế bạn để dành được {total_savings:,.0f} VNĐ ({pct_savings}%). Bạn đang thiếu hụt {savings_gap:,.0f} VNĐ.",
-        
+    recommendations = []
+    if savings_gap > 0:
+        recommendations.append(
+            f"Mục tiêu tiết kiệm tùy chọn {bench_savings}% thu nhập: {target_savings:,.0f} VNĐ. "
+            f"Thực tế bạn để dành được {total_savings:,.0f} VNĐ ({pct_savings}%). Bạn đang thiếu hụt {savings_gap:,.0f} VNĐ."
+        )
+    else:
+        recommendations.append(
+            f"Chúc mừng! Bạn đã đạt mục tiêu tiết kiệm {bench_savings}% thu nhập ({total_savings:,.0f} VNĐ / {target_savings:,.0f} VNĐ)."
+        )
+
+    recommendations.append(
         f"Cảnh báo tốc độ đốt tiền: Trung bình {daily_burn_rate:,.0f} VNĐ/ngày. "
-        f"{'Cần cắt giảm chi tiêu ngay để tránh cạn ví vào cuối tháng!' if is_deficit_risk else 'Dòng tiền duy trì ổn định, tiếp tục giữ vững phong độ!'}",
-        
-        f"Phát hiện {len(subscription_items)} khoản dịch vụ số định kỳ trừ ngầm {total_sub_leak:,.0f} VNĐ/tháng "
-        f"(Netflix, Spotify, iCloud...). Khuyến nghị hủy các gói ít sử dụng để tiết kiệm ngay ~{total_sub_leak:,.0f} VNĐ.",
-        
-        f"Ghi nhận {len(night_impulse_items)} đơn mua sắm đêm sau 22h00 tổng cộng {total_night_impulse:,.0f} VNĐ. "
-        f"Khuyến nghị áp dụng quy tắc 'chờ 24 giờ' để tiết kiệm thêm ~{total_night_impulse:,.0f} VNĐ.",
-        
-        f"Đã gom được {monthly_round_up_total:,.0f} VNĐ tiền lẻ làm tròn từ {round_up_txns_count} giao dịch. "
-        f"Bạn có thể chuyển ngay vào hũ Mục tiêu tài chính để kích hoạt lãi kép micro-investing!"
-    ]
+        f"{'Cần cắt giảm chi tiêu ngay để tránh cạn ví vào cuối tháng!' if is_deficit_risk else 'Dòng tiền duy trì ổn định, tiếp tục giữ vững phong độ!'}"
+    )
+
+    if subscription_items:
+        recommendations.append(
+            f"Phát hiện {len(subscription_items)} khoản dịch vụ số định kỳ trừ ngầm {total_sub_leak:,.0f} VNĐ/tháng "
+            f"(Netflix, Spotify, iCloud...). Khuyến nghị hủy các gói ít sử dụng để tiết kiệm ngay ~{total_sub_leak:,.0f} VNĐ."
+        )
+    if night_impulse_items:
+        recommendations.append(
+            f"Ghi nhận {len(night_impulse_items)} đơn mua sắm đêm sau 22h00 tổng cộng {total_night_impulse:,.0f} VNĐ. "
+            f"Khuyến nghị áp dụng quy tắc 'chờ 24 giờ' để tiết kiệm thêm ~{total_night_impulse:,.0f} VNĐ."
+        )
+    if round_up_config.get("enabled", True) and monthly_round_up_total > 0:
+        recommendations.append(
+            f"Đã gom được {monthly_round_up_total:,.0f} VNĐ tiền lẻ làm tròn từ {round_up_txns_count} giao dịch. "
+            f"Bạn có thể chuyển ngay vào hũ Mục tiêu tài chính để kích hoạt lãi kép micro-investing!"
+        )
 
     target_needs_amt = int(round(income_val * (bench_needs / 100.0)))
     target_wants_amt = int(round(income_val * (bench_wants / 100.0)))

@@ -27,7 +27,7 @@
     <div class="profile-header-card">
       <div class="profile-avatar">{{ user.full_name[0] if user.full_name else 'U' }}</div>
       <div class="profile-name" id="user-display-name">
-        {{ user.full_name }}
+        <span id="user-display-name-text">{{ user.full_name }}</span>
         <i class="fa-solid fa-circle-check" style="color:#0284C7;background:#FFFFFF;border-radius:50%;font-size:17px;vertical-align:middle;margin-left:4px;box-shadow:0 2px 4px rgba(0,0,0,0.15);" title="Tài khoản đã xác thực eKYC & Open Banking"></i>
       </div>
       <div class="profile-meta" id="user-display-meta">{{ user.email }} &bull; {{ user.occupation }}</div>
@@ -70,7 +70,7 @@
                 </div>
                 <div>
                   <div class="consent-bank-name">{{ c.bank_name }}</div>
-                  <div class="consent-acc-no">STK: •••• {{ c.account_no[-4:] if c.account_no else '9999' }}</div>
+                  <div class="consent-acc-no">STK: {{ c.account_no_masked or ('•••• ' ~ c.account_no[-4:] if c.account_no else '•••• 9999') }}</div>
                 </div>
               </div>
               <div class="consent-status-badge {% if c.status == 'ACTIVE' %}status-active{% else %}status-revoked{% endif %}">
@@ -101,7 +101,8 @@
                 <label class="switch-toggle">
                   <input type="checkbox" {% if 'read_balance' in (c.scopes or []) %}checked{% endif %}
                     {% if c.status != 'ACTIVE' %}disabled{% endif %}
-                    onchange="toggleConsentScope('{{ c.consent_id }}', 'read_balance', this)">
+                    data-consent-id="{{ c.consent_id }}" data-scope="read_balance"
+                    onchange="toggleConsentScope(this.dataset.consentId, this.dataset.scope, this)">
                   <span class="slider"></span>
                 </label>
               </div>
@@ -114,7 +115,8 @@
                 <label class="switch-toggle">
                   <input type="checkbox" {% if 'read_transactions' in (c.scopes or []) %}checked{% endif %}
                     {% if c.status != 'ACTIVE' %}disabled{% endif %}
-                    onchange="toggleConsentScope('{{ c.consent_id }}', 'read_transactions', this)">
+                    data-consent-id="{{ c.consent_id }}" data-scope="read_transactions"
+                    onchange="toggleConsentScope(this.dataset.consentId, this.dataset.scope, this)">
                   <span class="slider"></span>
                 </label>
               </div>
@@ -127,7 +129,8 @@
                 <label class="switch-toggle">
                   <input type="checkbox" {% if 'analyze_ai' in (c.scopes or []) %}checked{% endif %}
                     {% if c.status != 'ACTIVE' %}disabled{% endif %}
-                    onchange="toggleConsentScope('{{ c.consent_id }}', 'analyze_ai', this)">
+                    data-consent-id="{{ c.consent_id }}" data-scope="analyze_ai"
+                    onchange="toggleConsentScope(this.dataset.consentId, this.dataset.scope, this)">
                   <span class="slider"></span>
                 </label>
               </div>
@@ -136,11 +139,11 @@
             <!-- Action buttons -->
             <div class="consent-actions-row">
               {% if c.status == 'ACTIVE' %}
-                <button type="button" class="btn-consent-danger" onclick="confirmRevokeConsent('{{ c.consent_id }}', '{{ c.bank_name }}')">
+                <button type="button" class="btn-consent-danger" data-consent-id="{{ c.consent_id }}" data-bank-name="{{ c.bank_name }}" onclick="confirmRevokeConsent(this.dataset.consentId, this.dataset.bankName)">
                   <i class="fa-solid fa-lock"></i> Thu hồi quyền truy cập
                 </button>
               {% else %}
-                <button type="button" class="btn-consent-success" onclick="reauthorizeConsent('{{ c.consent_id }}', '{{ c.bank_name }}')">
+                <button type="button" class="btn-consent-success" data-consent-id="{{ c.consent_id }}" data-bank-name="{{ c.bank_name }}" onclick="reauthorizeConsent(this.dataset.consentId, this.dataset.bankName)">
                   <i class="fa-solid fa-rotate-right"></i> Cấp lại quyền 90 ngày
                 </button>
               {% endif %}
@@ -645,11 +648,13 @@ async function saveProfileChanges() {
       })
     });
     const data = await res.json();
-    if (data.status === 'success') {
+    if (res.ok && data.status === 'success') {
       if (window.showToast) window.showToast('Cập nhật thông tin thành công!', 'success');
-      document.getElementById('user-display-name').textContent = fullName;
+      const nameTextEl = document.getElementById('user-display-name-text');
+      if (nameTextEl) nameTextEl.textContent = fullName;
       document.getElementById('user-display-meta').textContent = `${email} • ${occupation}`;
-      document.getElementById('user-display-income').textContent = `💰 Thu nhập: ${income.toLocaleString('vi-VN')}đ/tháng`;
+      const savedIncome = (data.user && data.user.monthly_income !== undefined) ? Number(data.user.monthly_income) : income;
+      document.getElementById('user-display-income').textContent = `💰 Thu nhập: ${savedIncome.toLocaleString('vi-VN')}đ/tháng`;
       closeProfileEditModal();
     } else {
       if (window.showToast) window.showToast(data.message || 'Lỗi cập nhật hồ sơ!', 'error');

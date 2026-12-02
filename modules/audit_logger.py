@@ -48,8 +48,19 @@ def save_audit_logs(logs):
             raise
 
 
-def log_action(actor, action, target, result="Success", details="", ip="127.0.0.1"):
+def log_action(actor, action, target, result="Success", details="", ip=None):
     actor_name = str(actor or "system")
+    resolved_ip = ip
+    if not resolved_ip:
+        try:
+            from flask import has_request_context, request
+            if has_request_context():
+                resolved_ip = request.headers.get("X-Forwarded-For", request.remote_addr) or "127.0.0.1"
+                resolved_ip = str(resolved_ip).split(",")[0].strip()
+            else:
+                resolved_ip = "127.0.0.1"
+        except Exception:
+            resolved_ip = "127.0.0.1"
     with SessionLocal() as db:
         user = db.query(User).filter(User.username == actor_name).first()
         entry = AuditLog(
@@ -60,7 +71,7 @@ def log_action(actor, action, target, result="Success", details="", ip="127.0.0.
             target=str(target or "system"),
             result=str(result),
             details=str(details or ""),
-            ip=ip,
+            ip=resolved_ip,
             timestamp=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         )
         db.add(entry)

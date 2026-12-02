@@ -66,7 +66,7 @@
 
       <div class="otp-resend">
         Không nhận được mã?
-        <button type="button" id="resend-btn">Gửi lại (<span id="countdown">60</span>s)</button>
+        <button type="button" id="resend-btn" class="disabled" disabled>Gửi lại (<span id="countdown">60</span>s)</button>
       </div>
 
       <button type="submit" class="btn-primary" id="verify-btn" disabled>Tiếp tục</button>
@@ -90,10 +90,4 @@
 
 {% block scripts %}
 <script src="{{ url_for('static', filename='js/otp.js') }}"></script>
-<script>
-document.getElementById('resend-btn').addEventListener('click', function() {
-  if (!this.classList.contains('active')) return;
-  document.getElementById('resend-form').submit();
-});
-</script>
 {% endblock %}

@@ -36,12 +36,16 @@ function escapeHtmlMain(str) {
 }
 
 let bankPushTimer = null;
+let sharedAudioCtx = null;
 
 function playBankChime() {
   try {
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
     if (!AudioCtx) return;
-    const ctx = new AudioCtx();
+    if (!sharedAudioCtx || sharedAudioCtx.state === 'closed') {
+      sharedAudioCtx = new AudioCtx();
+    }
+    const ctx = sharedAudioCtx;
     if (ctx.state === 'suspended') {
       ctx.resume();
     }
@@ -181,7 +185,7 @@ function showToast(message, type = 'info') {
   const toast = document.createElement('div');
   toast.id = 'finlab-toast';
   toast.className = `toast toast-${type}`;
-  toast.innerHTML = `<i class="fa-solid ${icons[type] || icons.info}"></i><span>${message}</span>`;
+  toast.innerHTML = `<i class="fa-solid ${icons[type] || icons.info}"></i><span>${escapeHtmlMain(message)}</span>`;
   document.body.appendChild(toast);
 
   requestAnimationFrame(() => {
@@ -210,23 +214,19 @@ initToastQueue();
 function initChatbot() {
   const triggerTop = document.getElementById('chatbot-fab-top');
   const triggerGlobal = document.getElementById('chatbot-global-fab');
-  
-  if (triggerTop) {
-    triggerTop.addEventListener('click', (e) => {
+
+  // Tránh gắn trùng click listener nếu phần tử đã có inline onclick="...toggleInAppChat..."
+  [triggerTop, triggerGlobal].forEach(el => {
+    if (!el) return;
+    const inlineHandler = el.getAttribute('onclick') || '';
+    if (inlineHandler.includes('toggleInAppChat')) return;
+    el.addEventListener('click', (e) => {
       e.preventDefault();
       if (typeof window.toggleInAppChat === 'function') {
         window.toggleInAppChat();
       }
     });
-  }
-  if (triggerGlobal) {
-    triggerGlobal.addEventListener('click', (e) => {
-      e.preventDefault();
-      if (typeof window.toggleInAppChat === 'function') {
-        window.toggleInAppChat();
-      }
-    });
-  }
+  });
 }
 
 // ==========================================================================
@@ -333,8 +333,13 @@ async function submitSimulateTxn() {
         description: desc
       })
     });
+    const ct = (res.headers.get('content-type') || '').toLowerCase();
+    if (!ct.includes('application/json')) {
+      if (window.showToast) window.showToast('Phiên đăng nhập hết hạn hoặc lỗi máy chủ!', 'error');
+      return;
+    }
     const data = await res.json();
-    if (data.status === 'success' || data.success) {
+    if (res.ok && (data.status === 'success' || data.success)) {
       const resBox = document.getElementById('sim-result-box');
       if (resBox) {
         const refEl = document.getElementById('sim-res-ref');
@@ -371,10 +376,10 @@ async function submitSimulateTxn() {
         try {
           const wallets = loadWallets();
           const target = wallets.find(w => {
-            const prov = (w.provider || '').toLowerCase();
-            const nm = (w.name || '').toLowerCase();
-            const b = bank.toLowerCase();
-            return prov.includes(b) || b.includes(prov) || nm.includes(b);
+            const prov = (w.provider || '').toLowerCase().trim();
+            const nm = (w.name || '').toLowerCase().trim();
+            const b = bank.toLowerCase().trim();
+            return (prov && (prov.includes(b) || b.includes(prov))) || (nm && nm.includes(b));
           });
           if (target && data.updated_wallet_balance !== null && data.updated_wallet_balance !== undefined) {
             target.currentBalance = data.updated_wallet_balance;
@@ -444,21 +449,7 @@ async function quickFireWebhookPreset(bank, desc, amount, type) {
   desc = desc || 'Chi tiêu qua ngân hàng';
   bank = bank || 'MB Bank';
 
-  // 1. Kích hoạt hiệu ứng chuông & notification tức thì
-  if (typeof window.triggerBankPushNotification === 'function') {
-    window.triggerBankPushNotification({
-      bank: bank,
-      type: type,
-      amount: amount,
-      description: desc,
-      balance: type === 'INFLOW' ? 32455000 : 7410000,
-      account: '•••• 4321',
-      aiCategory: desc.includes('Highlands') ? 'Cà phê & Đồ uống' : (desc.includes('Grab') ? 'Ăn uống & Cà phê' : (desc.includes('Shopee') ? 'Mua sắm & Giải trí' : 'Thu nhập lương')),
-      aiBucket: type === 'INFLOW' ? 'Dòng thu nhập (Inflow)' : (desc.includes('Shopee') ? 'Nhu cầu linh hoạt (Wants)' : 'Nhu cầu thiết yếu (Needs)')
-    });
-  }
-
-  // 2. Gửi request Webhook Event lên server
+  // Gửi request Webhook Event lên server trước, chỉ phát thông báo khi server xác nhận thành công
   try {
     const res = await fetch('/api/open-banking/simulate-transaction', {
       method: 'POST',
@@ -470,16 +461,35 @@ async function quickFireWebhookPreset(bank, desc, amount, type) {
         description: desc
       })
     });
+    const ct = (res.headers.get('content-type') || '').toLowerCase();
+    if (!ct.includes('application/json')) {
+      if (window.showToast) window.showToast('Phiên đăng nhập hết hạn hoặc lỗi máy chủ!', 'error');
+      return;
+    }
     const data = await res.json();
-    if (data.status === 'success' || data.success) {
+    if (res.ok && (data.status === 'success' || data.success)) {
+      const ai = data.ai_analysis || {};
+      if (typeof window.triggerBankPushNotification === 'function') {
+        window.triggerBankPushNotification({
+          bank: bank,
+          type: type,
+          amount: amount,
+          description: desc,
+          balance: data.updated_wallet_balance,
+          account: (data.transaction && data.transaction.account_number) ? data.transaction.account_number : '•••• 4321',
+          aiCategory: ai.category || 'Phân loại tự động',
+          aiBucket: ai.bucket_label || (type === 'INFLOW' ? 'Dòng thu nhập (Inflow)' : 'Nhu cầu linh hoạt (Wants)')
+        });
+      }
+
       if (typeof loadWallets === 'function') {
         try {
           const wallets = loadWallets();
           const target = wallets.find(w => {
-            const prov = (w.provider || '').toLowerCase();
-            const nm = (w.name || '').toLowerCase();
-            const b = bank.toLowerCase();
-            return prov.includes(b) || b.includes(prov) || nm.includes(b);
+            const prov = (w.provider || '').toLowerCase().trim();
+            const nm = (w.name || '').toLowerCase().trim();
+            const b = bank.toLowerCase().trim();
+            return (prov && (prov.includes(b) || b.includes(prov))) || (nm && nm.includes(b));
           });
           if (target && data.updated_wallet_balance !== null && data.updated_wallet_balance !== undefined) {
             target.currentBalance = data.updated_wallet_balance;
@@ -492,13 +502,15 @@ async function quickFireWebhookPreset(bank, desc, amount, type) {
 
       const statusEl = document.getElementById('ddp-last-event');
       if (statusEl) {
-        const ai = data.ai_analysis || {};
         statusEl.innerHTML = `<i class="fa-solid fa-circle-check" style="color:#10B981;"></i> Đã bắn Webhook: <strong>${escapeHtmlMain(desc)}</strong> (${type === 'INFLOW' ? '+' : '-'}${amount.toLocaleString('vi-VN')}đ)<br><span style="color:#CBD5E1;font-size:9.5px;">AI: ${escapeHtmlMain(ai.category || 'Mới')} &bull; ${escapeHtmlMain(ai.bucket_label || 'Phân loại tự động')}</span>`;
         statusEl.style.display = 'block';
       }
+    } else {
+      if (window.showToast) window.showToast(data.message || 'Không thể bắn Webhook mô phỏng!', 'error');
     }
   } catch(e) {
     console.error('Quick fire error:', e);
+    if (window.showToast) window.showToast('Lỗi kết nối máy chủ mô phỏng!', 'error');
   }
 }
 

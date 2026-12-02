@@ -6,8 +6,9 @@ Cấu hình qua biến môi trường hoặc file .env:
   MAIL_PASSWORD = xxxx xxxx xxxx xxxx   (Gmail App Password)
 """
 
+import hmac
 import os
-import random
+import secrets
 import smtplib
 import time
 from email.mime.multipart import MIMEMultipart
@@ -30,8 +31,8 @@ OTP_EXPIRE_SECONDS = 300
 
 
 def generate_otp() -> str:
-    """Sinh mã OTP 6 chữ số ngẫu nhiên."""
-    return str(random.randint(100000, 999999))
+    """Sinh mã OTP 6 chữ số an toàn mật mã (CSPRNG)."""
+    return f"{secrets.randbelow(900000) + 100000:06d}"
 
 
 def send_otp_email(to_email: str, otp: str) -> dict:
@@ -117,11 +118,13 @@ def is_otp_expired(created_at: float) -> bool:
 
 def verify_otp(session_otp: str, session_created_at: float, input_otp: str) -> dict:
     """
-    Xác minh mã OTP người dùng nhập.
+    Xác minh mã OTP người dùng nhập (constant-time compare).
     Trả về {'valid': True} hoặc {'valid': False, 'reason': '...'}
     """
+    if not session_otp or not session_created_at:
+        return {'valid': False, 'reason': 'Không tìm thấy phiên OTP. Vui lòng yêu cầu mã mới!'}
     if is_otp_expired(session_created_at):
         return {'valid': False, 'reason': 'Mã OTP đã hết hạn. Vui lòng yêu cầu mã mới!'}
-    if input_otp.strip() != session_otp:
+    if not hmac.compare_digest(str(input_otp or '').strip(), str(session_otp).strip()):
         return {'valid': False, 'reason': 'Mã OTP không đúng. Vui lòng thử lại!'}
     return {'valid': True}

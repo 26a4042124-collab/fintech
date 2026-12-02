@@ -620,7 +620,7 @@
 
         <div class="sidebar-bottom-actions">
             <!-- Nút chuyển sang Giao diện Người dùng PFM -->
-            <a href="/" class="btn-switch-user-pfm" title="Xem giao diện bảng điều khiển người dùng PFM">
+            <a href="{{ url_for('dashboard') }}" class="btn-switch-user-pfm" title="Xem giao diện bảng điều khiển người dùng PFM">
                 <i class="fa-solid fa-desktop"></i>
                 <span>Giao diện Người dùng (PFM)</span>
             </a>
@@ -628,11 +628,11 @@
             <div class="admin-profile-pill">
                 <div style="display: flex; align-items: center; gap: 0.5rem; overflow: hidden;">
                     <div style="width: 28px; height: 28px; border-radius: 50%; background: #4f46e5; color: white; display: flex; align-items: center; justify-content: center; font-weight: 700; font-size: 0.75rem;">
-                        {{ admin_user.full_name[0] if admin_user else 'A' }}
+                        {{ admin_user.full_name[0] if admin_user and admin_user.full_name else 'A' }}
                     </div>
                     <div style="overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">
-                        <div style="font-size: 0.78rem; font-weight: 700; color: #ffffff;">{{ admin_user.full_name }}</div>
-                        <div style="font-size: 0.65rem; color: #a5b4fc;">{{ admin_user.role|upper }}</div>
+                        <div style="font-size: 0.78rem; font-weight: 700; color: #ffffff;">{{ admin_user.full_name if admin_user else 'Quản trị viên' }}</div>
+                        <div style="font-size: 0.65rem; color: #a5b4fc;">{{ (admin_user.role|upper) if admin_user and admin_user.role else 'ADMIN' }}</div>
                     </div>
                 </div>
                 <a href="{{ url_for('logout') }}" title="Đăng xuất" style="color: #f87171; padding: 0.2rem 0.4rem; font-size: 0.85rem;">
@@ -673,14 +673,25 @@
 
     <!-- Notification Toast Helper -->
     <script>
+        function escapeAdminHtml(str) {
+            if (str === null || str === undefined) return '';
+            return String(str)
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;')
+                .replace(/'/g, '&#39;');
+        }
+        window.escapeAdminHtml = escapeAdminHtml;
+
         function showAdminToast(title, message, isSuccess = true) {
             const toast = document.createElement('div');
             toast.className = 'admin-toast';
             toast.innerHTML = `
                 <i class="fa-solid ${isSuccess ? 'fa-circle-check' : 'fa-circle-exclamation'}" style="color: ${isSuccess ? '#10b981' : '#ef4444'}; font-size: 1.15rem;"></i>
                 <div>
-                    <div style="font-weight: 700;">${title}</div>
-                    <div style="font-size: 0.78rem; opacity: 0.85;">${message}</div>
+                    <div style="font-weight: 700;">${escapeAdminHtml(title)}</div>
+                    <div style="font-size: 0.78rem; opacity: 0.85;">${escapeAdminHtml(message)}</div>
                 </div>
             `;
             document.body.appendChild(toast);

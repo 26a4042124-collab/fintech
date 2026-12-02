@@ -58,37 +58,38 @@ document.addEventListener('DOMContentLoaded', () => {
 
   // Countdown timer
   let seconds = 60;
+  if (resendBtn) {
+    resendBtn.classList.add('disabled');
+    resendBtn.classList.remove('active');
+    resendBtn.disabled = true;
+    resendBtn.style.cursor = 'not-allowed';
+  }
+
   const timer = setInterval(() => {
     seconds--;
     if (countdownEl) countdownEl.textContent = seconds;
     if (seconds <= 0) {
       clearInterval(timer);
-      resendBtn.classList.remove('disabled');
-      resendBtn.innerHTML = 'Yêu cầu gửi lại mã OTP';
-      resendBtn.style.cursor = 'pointer';
+      if (resendBtn) {
+        resendBtn.classList.remove('disabled');
+        resendBtn.classList.add('active');
+        resendBtn.disabled = false;
+        resendBtn.innerHTML = 'Yêu cầu gửi lại mã OTP';
+        resendBtn.style.cursor = 'pointer';
+      }
     }
   }, 1000);
 
   if (resendBtn) {
     resendBtn.addEventListener('click', () => {
-      if (resendBtn.classList.contains('disabled')) return;
-      // Reset
-      seconds = 60;
-      resendBtn.classList.add('disabled');
-      resendBtn.innerHTML = 'Yêu cầu gửi lại mã OTP (<span id="countdown">60</span>s)';
-      // Restart timer
-      const newCountdown = document.getElementById('countdown');
-      let s2 = 60;
-      const t2 = setInterval(() => {
-        s2--;
-        if (newCountdown) newCountdown.textContent = s2;
-        if (s2 <= 0) {
-          clearInterval(t2);
-          resendBtn.classList.remove('disabled');
-          resendBtn.innerHTML = 'Yêu cầu gửi lại mã OTP';
-        }
-      }, 1000);
-      if (typeof showToast === 'function') showToast('Mã OTP mới đã được gửi! (Demo: nhập bất kỳ 6 số)', 'success');
+      if (resendBtn.disabled || resendBtn.classList.contains('disabled')) return;
+      const resendForm = document.getElementById('resend-form');
+      if (resendForm) {
+        resendBtn.disabled = true;
+        resendBtn.classList.add('disabled');
+        resendBtn.textContent = 'Đang gửi lại...';
+        resendForm.submit();
+      }
     });
   }
 });

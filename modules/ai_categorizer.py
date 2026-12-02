@@ -60,7 +60,7 @@ DEFAULT_RULES = {
         "bucket": "NEEDS"
     },
     "cat_savings_investment": {
-        "keywords": ["TIET KIEM", "TICH LUY", "CHUNG CHI QUY", "DAU TU", "SAVINGS"],
+        "keywords": ["TIET KIEM", "TICH LUY", "CHUNG CHI QUY", "DAU TU", "SAVINGS", "AUTO-SAVE", "PIS AUTO-SAVE", "HEO DAT"],
         "name": "Tiết kiệm & Tích sản",
         "bucket": "SAVINGS"
     }
@@ -118,9 +118,13 @@ def is_night_time(timestamp_str):
     """
     Kiểm tra xem giao dịch có diễn ra vào khung giờ đêm (22h00 - 04h00 sáng)
     để phát hiện chi tiêu bốc đồng (Impulse Spending).
+    Hỗ trợ cả định dạng 'YYYY-MM-DD HH:MM:SS' và ISO-8601 'YYYY-MM-DDTHH:MM:SS'.
     """
+    if not timestamp_str:
+        return False
     try:
-        dt = datetime.strptime(timestamp_str, "%Y-%m-%d %H:%M:%S")
+        s = str(timestamp_str).strip().replace("Z", "+00:00")
+        dt = datetime.fromisoformat(s[:19])
         hour = dt.hour
         return hour >= 22 or hour < 4
     except Exception:
@@ -158,13 +162,24 @@ def compute_match_confidence(desc_upper, desc_ascii, kw_upper, kw_ascii, source_
 def categorize_transaction(description, timestamp_str="", txn_type="OUTFLOW", categories=None):
     """
     Mô hình AI/NLP xử lý ngôn ngữ tự nhiên:
-    Đọc từ điển động từ categories.json -> gán nhãn danh mục và 3 rổ ngân sách (Needs/Wants/Savings).
+    Đọc từ điển động từ SQLite categories -> gán nhãn danh mục và 3 rổ ngân sách (Needs/Wants/Savings).
     Loại bỏ dấu tiếng Việt và nhận diện chính xác các trường hợp ngoại lệ.
     """
-    desc_upper = description.upper()
+    desc_upper = str(description or "").upper()
     desc_ascii = remove_accents(desc_upper)
     if categories is None:
         categories = load_categories()
+
+    # Nhận diện sớm giao dịch Auto-Save / Tiết kiệm PIS
+    if txn_type == "OUTFLOW" and any(sk in desc_ascii for sk in ["AUTO-SAVE", "PIS AUTO-SAVE", "HEO DAT", "TIET KIEM TU DONG"]):
+        return {
+            "rule_key": "cat_savings_investment",
+            "category": "Tiết kiệm & Tích sản",
+            "bucket": "SAVINGS",
+            "is_night_spending": False,
+            "is_subscription": False,
+            "confidence_score": 0.98,
+        }
 
     # Nhận diện subscription sớm để tránh false-positives
     is_sub_desc = any(sk in desc_ascii for sk in ["NETFLIX", "SPOTIFY", "APPLE.COM/BILL", "ICLOUD", "YOUTUBE PREMIUM", "CHATGPT"])
@@ -192,6 +207,9 @@ def categorize_transaction(description, timestamp_str="", txn_type="OUTFLOW", ca
                 if kw_ascii == "LUONG":
                     if any(bad in desc_ascii for bad in ["DUNG LUONG", "CHAT LUONG", "SO LUONG", "KHOI LUONG"]):
                         continue
+                # Bảo vệ 'SHOPEE' không cướp 'SHOPEEFOOD' (đồ ăn)
+                if kw_ascii == "SHOPEE" and "SHOPEEFOOD" in desc_ascii:
+                    continue
 
                 matched = (
                     re.search(r'\b' + re.escape(kw_upper) + r'\b', desc_upper) or
@@ -264,43 +282,97 @@ def categorize_transaction(description, timestamp_str="", txn_type="OUTFLOW", ca
 def process_all_transactions(transactions):
     """
     Xử lý gán nhãn toàn bộ danh sách giao dịch đầu vào.
-    Hỗ trợ đa dạng hóa nguồn tiền vào và nhận diện chuyển khoản nội bộ.
+    Cache danh mục 1 lần (tránh N+1 query), tôn trọng danh mục người dùng đã lưu từ OCR/MANUAL/PIS,
+    và nhận diện chuyển khoản nội bộ.
     """
+    cached_categories = load_categories()
+    income_cats = [
+        c for c in cached_categories
+        if not c.get("is_hidden", False) and (c.get("bucket") == "INCOME" or c.get("type") == "INCOME")
+    ]
+    cat_bucket_map = {c["name"]: c.get("bucket", "WANTS") for c in cached_categories}
+
     enriched = []
     for t in transactions:
         t_copy = dict(t)
+        txn_id = str(t_copy.get("id") or "")
+        desc_raw = str(t_copy.get("description") or "")
+        desc_ascii = remove_accents(desc_raw.upper())
+        source = str(t_copy.get("source") or "").upper()
+        is_transfer = (
+            txn_id.startswith("TRANSFER_")
+            or any(w in desc_ascii for w in ["CHUYEN KHOAN NOI BO", "CHUYEN NOI BO", "CHUYEN TIEN NOI BO"])
+        )
+        t_copy["is_internal_transfer"] = is_transfer
+
         if t_copy.get("type") == "INFLOW":
-            desc_ascii = remove_accents((t_copy.get("description") or "").upper())
-            if any(w in desc_ascii for w in ["LUONG", "SALARY", "PAYROLL", "CONG TY"]):
-                t_copy["ai_category"] = "Thu nhập tiền lương"
-                t_copy["ai_confidence"] = 0.98
-            elif any(w in desc_ascii for w in ["THUONG", "BONUS"]):
-                t_copy["ai_category"] = "Thu nhập tiền thưởng"
-                t_copy["ai_confidence"] = 0.95
-            elif any(w in desc_ascii for w in ["HOAN TIEN", "REFUND", "CASHBACK"]):
-                t_copy["ai_category"] = "Hoàn tiền & Khuyến mại"
-                t_copy["ai_confidence"] = 0.93
-            elif any(w in desc_ascii for w in ["CHUYEN KHOAN NOI BO", "NAP TIEN TU", "CHUYEN NOI BO"]):
+            matched_inc = None
+            if is_transfer:
                 t_copy["ai_category"] = "Chuyển tiền nội bộ"
                 t_copy["ai_confidence"] = 0.96
+                matched_inc = True
             else:
-                t_copy["ai_category"] = "Thu nhập khác"
-                t_copy["ai_confidence"] = 0.88
+                for ic in income_cats:
+                    for kw in (ic.get("keywords") or []):
+                        kw_ascii = remove_accents(str(kw).upper())
+                        if kw_ascii == "LUONG" and any(b in desc_ascii for b in ["DUNG LUONG", "CHAT LUONG", "SO LUONG"]):
+                            continue
+                        if kw_ascii and kw_ascii in desc_ascii:
+                            t_copy["ai_category"] = ic["name"]
+                            t_copy["ai_confidence"] = 0.96
+                            matched_inc = True
+                            break
+                    if matched_inc:
+                        break
+            if not matched_inc:
+                if any(w in desc_ascii for w in ["LUONG", "SALARY", "PAYROLL", "CONG TY"]):
+                    t_copy["ai_category"] = "Thu nhập tiền lương"
+                    t_copy["ai_confidence"] = 0.98
+                elif any(w in desc_ascii for w in ["THUONG", "BONUS"]):
+                    t_copy["ai_category"] = "Thu nhập tiền thưởng"
+                    t_copy["ai_confidence"] = 0.95
+                elif any(w in desc_ascii for w in ["HOAN TIEN", "REFUND", "CASHBACK"]):
+                    t_copy["ai_category"] = "Hoàn tiền & Khuyến mại"
+                    t_copy["ai_confidence"] = 0.93
+                elif any(w in desc_ascii for w in ["NAP TIEN TU"]):
+                    t_copy["ai_category"] = "Chuyển tiền nội bộ"
+                    t_copy["ai_confidence"] = 0.96
+                    t_copy["is_internal_transfer"] = True
+                else:
+                    t_copy["ai_category"] = t_copy.get("category") or "Thu nhập khác"
+                    t_copy["ai_confidence"] = 0.88
 
             t_copy["ai_bucket"] = "INCOME"
             t_copy["is_night_spending"] = False
             t_copy["is_subscription"] = False
         else:
-            cat_result = categorize_transaction(
-                t_copy.get("description", ""), 
-                t_copy.get("timestamp", ""),
-                txn_type=t_copy.get("type", "OUTFLOW")
-            )
-            t_copy["ai_category"] = cat_result["category"]
-            t_copy["ai_bucket"] = cat_result["bucket"]
-            t_copy["is_night_spending"] = cat_result["is_night_spending"]
-            t_copy["is_subscription"] = cat_result["is_subscription"]
-            t_copy["ai_confidence"] = cat_result["confidence_score"]
+            if is_transfer:
+                t_copy["ai_category"] = "Chuyển tiền nội bộ"
+                t_copy["ai_bucket"] = "TRANSFER"
+                t_copy["is_night_spending"] = False
+                t_copy["is_subscription"] = False
+                t_copy["ai_confidence"] = 0.98
+            elif source in ("MANUAL", "OCR", "PIS_SAVINGS") and t_copy.get("category"):
+                saved_cat = t_copy["category"]
+                saved_bucket = t_copy.get("saved_bucket") or cat_bucket_map.get(saved_cat, "WANTS")
+                is_sub = "SUBSCRIPTION" in saved_cat.upper() or "ĐỊNH KỲ" in saved_cat.upper()
+                t_copy["ai_category"] = saved_cat
+                t_copy["ai_bucket"] = "SAVINGS" if source == "PIS_SAVINGS" else saved_bucket
+                t_copy["is_subscription"] = is_sub
+                t_copy["is_night_spending"] = False if (is_sub or t_copy["ai_bucket"] != "WANTS") else is_night_time(t_copy.get("timestamp", ""))
+                t_copy["ai_confidence"] = 0.99
+            else:
+                cat_result = categorize_transaction(
+                    desc_raw,
+                    t_copy.get("timestamp", ""),
+                    txn_type=t_copy.get("type", "OUTFLOW"),
+                    categories=cached_categories,
+                )
+                t_copy["ai_category"] = cat_result["category"]
+                t_copy["ai_bucket"] = cat_result["bucket"]
+                t_copy["is_night_spending"] = cat_result["is_night_spending"]
+                t_copy["is_subscription"] = cat_result["is_subscription"]
+                t_copy["ai_confidence"] = cat_result["confidence_score"]
             
         enriched.append(t_copy)
     return enriched
