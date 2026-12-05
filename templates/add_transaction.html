@@ -336,22 +336,39 @@
       <div class="glass-card-solid mt-16" style="padding:16px;">
         <!-- Account / Wallet select -->
         <div class="form-group mb-12">
-          <label class="form-label" style="font-size:13px;"><i class="fa-solid fa-wallet text-accent"></i> Ví / Tài khoản thanh toán</label>
-          <select name="bank" class="form-input" style="padding:12px 14px;font-size:14px;background:#FFF;">
+          <label class="form-label" id="source-wallet-label" style="font-size:13px;"><i class="fa-solid fa-wallet text-accent"></i> Ví / Tài khoản thanh toán</label>
+          <select name="bank" id="source-wallet-select" class="form-input" style="padding:12px 14px;font-size:14px;background:#FFF;">
             {% set has_manual_cash = namespace(found=false) %}
             {% if wallets %}
               {% for w in wallets %}
                 {% if w.type == 'CASH' or 'tiền mặt' in (w.name|default('')|lower) %}
                   {% set has_manual_cash.found = true %}
                 {% endif %}
-                <option value="{{ w.name }}">
+                <option value="{{ w.name }}" data-wallet-id="{{ w.id }}">
                   {% if w.type == 'CASH' %}💵{% elif w.type == 'E_WALLET' %}📱{% else %}🏦{% endif %}
                   {{ w.name }} ({{ "{:,.0f}".format(w.currentBalance|default(0)) }}đ)
                 </option>
               {% endfor %}
             {% endif %}
             {% if not has_manual_cash.found %}
-              <option value="Ví Tiền mặt" {% if not wallets %}selected{% endif %}>💵 Ví Tiền mặt (tự tạo nếu chưa có)</option>
+              <option value="Ví Tiền mặt" data-wallet-id="" {% if not wallets %}selected{% endif %}>💵 Ví Tiền mặt (tự tạo nếu chưa có)</option>
+            {% endif %}
+          </select>
+        </div>
+
+        <!-- Destination Wallet select (only for TRANSFER tab) -->
+        <div class="form-group mb-12" id="dest-wallet-group" style="display:none;">
+          <label class="form-label" style="font-size:13px;"><i class="fa-solid fa-arrow-right-arrow-left text-accent"></i> Ví / Tài khoản nhận tiền</label>
+          <select name="to_bank" id="dest-wallet-select" class="form-input" style="padding:12px 14px;font-size:14px;background:#FFF;" disabled>
+            {% if wallets and wallets|length >= 2 %}
+              {% for w in wallets %}
+                <option value="{{ w.name }}" {% if loop.index == 2 %}selected{% endif %}>
+                  {% if w.type == 'CASH' %}💵{% elif w.type == 'E_WALLET' %}📱{% else %}🏦{% endif %}
+                  {{ w.name }} ({{ "{:,.0f}".format(w.currentBalance|default(0)) }}đ)
+                </option>
+              {% endfor %}
+            {% else %}
+              <option value="">-- Cần ít nhất 2 ví để chuyển nội bộ --</option>
             {% endif %}
           </select>
         </div>
@@ -1131,21 +1148,33 @@ function switchType(type, btn) {
   const expCats = document.getElementById('expense-categories');
   const incCats = document.getElementById('income-categories');
   const label = document.getElementById('amount-type-label');
+  const destGroup = document.getElementById('dest-wallet-group');
+  const destSelect = document.getElementById('dest-wallet-select');
+  const srcLabel = document.getElementById('source-wallet-label');
 
   if (type === 'INFLOW') {
     expCats.style.display = 'none';
     incCats.style.display = 'grid';
     if (label) label.textContent = 'Số tiền thu vào';
+    if (destGroup) destGroup.style.display = 'none';
+    if (destSelect) destSelect.disabled = true;
+    if (srcLabel) srcLabel.innerHTML = '<i class="fa-solid fa-wallet text-accent"></i> Ví / Tài khoản nhận tiền';
     selectCategory('Tiền lương', incCats.querySelector('.cat-card'), '💼');
   } else if (type === 'TRANSFER') {
-    expCats.style.display = 'grid';
+    expCats.style.display = 'none';
     incCats.style.display = 'none';
     if (label) label.textContent = 'Số tiền chuyển khoản';
-    selectCategory('Khác', expCats.querySelector('.cat-card:last-child'), '🔄');
+    if (destGroup) destGroup.style.display = 'block';
+    if (destSelect) destSelect.disabled = false;
+    if (srcLabel) srcLabel.innerHTML = '<i class="fa-solid fa-wallet text-accent"></i> Ví / Tài khoản nguồn';
+    selectCategory('Chuyển tiền nội bộ', null, '🔄');
   } else {
     expCats.style.display = 'grid';
     incCats.style.display = 'none';
     if (label) label.textContent = 'Số tiền chi ra';
+    if (destGroup) destGroup.style.display = 'none';
+    if (destSelect) destSelect.disabled = true;
+    if (srcLabel) srcLabel.innerHTML = '<i class="fa-solid fa-wallet text-accent"></i> Ví / Tài khoản thanh toán';
     selectCategory('Ăn uống', expCats.querySelector('.cat-card'), '🍜');
   }
 

@@ -94,15 +94,16 @@
     </div>
 
     <!-- Heo đất làm tròn (Round-up) -->
-    {% set ru_cfg = user.round_up or {'enabled': True, 'step': 10000, 'accumulated': 0, 'target_goal_id': None} %}
+    {% set ru_cfg = user.round_up or {'enabled': True, 'step': 10000, 'accumulated_total': 0, 'target_goal_id': None} %}
     {% set ru_stats = health.round_up or {} %}
+    {% set ru_acc = ru_cfg.accumulated_total if ru_cfg.accumulated_total is defined else (ru_cfg.accumulated or 0) %}
     <div class="glass-card-solid" style="margin-top:16px;padding:14px 16px;border-radius:16px;">
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
         <div style="display:flex;align-items:center;gap:8px;">
           <span style="font-size:20px;">🐷</span>
           <div>
             <div style="font-size:13.5px;font-weight:800;color:var(--text-primary);">Heo đất làm tròn (Round-up)</div>
-            <div style="font-size:11px;color:var(--text-muted);">Đã tích lũy: <strong style="color:var(--accent);" id="ru-accumulated-display">{{ "{:,.0f}".format(ru_cfg.accumulated or ru_stats.monthly_round_up_total or 0) }}đ</strong></div>
+            <div style="font-size:11px;color:var(--text-muted);">Số dư sẵn sàng đổ hũ: <strong style="color:var(--accent);" id="ru-accumulated-display">{{ "{:,.0f}".format(ru_acc) }}đ</strong>{% if ru_stats.monthly_round_up_total %} <span style="opacity:0.8;">(ước tính tháng: {{ "{:,.0f}".format(ru_stats.monthly_round_up_total) }}đ)</span>{% endif %}</div>
           </div>
         </div>
         <label style="display:flex;align-items:center;gap:6px;font-size:11px;font-weight:700;cursor:pointer;">
@@ -272,6 +273,15 @@
           <button type="button" class="btn-ghost" style="font-size:11px;padding:6px;border-radius:8px;background:#F1F5F9;border:1px solid #CBD5E1;" onclick="setDepositAmount(1000000)">+1M</button>
           <button type="button" class="btn-ghost" style="font-size:11px;padding:6px;border-radius:8px;background:#F1F5F9;border:1px solid #CBD5E1;" onclick="setDepositAmount(2000000)">+2M</button>
         </div>
+        <div class="form-group mb-4">
+          <label class="form-label">Trích từ ví (tuỳ chọn)</label>
+          <select class="form-input" id="deposit-goal-wallet" style="font-size:12.5px;padding:9px 10px;">
+            <option value="">-- Ghi nhận nạp thủ công (không trừ ví) --</option>
+            {% for w in (user.wallets or []) %}
+            <option value="{{ w.id }}">{{ w.name }} ({{ "{:,.0f}".format(w.currentBalance or 0) }}đ)</option>
+            {% endfor %}
+          </select>
+        </div>
       </div>
       <div class="modal-footer">
         <button type="button" class="btn-secondary" style="width:auto;padding:10px 18px;" onclick="closeDepositGoalModal()">Hủy</button>
@@ -389,10 +399,13 @@ async function submitDepositGoal() {
   if (btn) { btn.disabled = true; btn.textContent = 'Đang nạp...'; }
 
   try {
+    const walletId = document.getElementById('deposit-goal-wallet')?.value || '';
+    const payload = { amount: amt };
+    if (walletId) payload.wallet_id = walletId;
     const res = await fetch(`/api/goals/${currentDepositGoalId}/deposit`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ amount: amt })
+      body: JSON.stringify(payload)
     });
     const d = await res.json();
     if (d.success) {
@@ -615,7 +628,8 @@ async function createPISPayment() {
     const hintBox = document.getElementById("pis-otp-hint-box");
     if (hintBox) {
       if (data.sandbox_otp_hint) {
-        hintBox.innerHTML = `<i class="fa-solid fa-key"></i> Chế độ Sandbox — Mã SmartOTP của bạn: <strong style="font-size:15px;letter-spacing:3px;color:#FFF;">${escapeHtmlMain ? escapeHtmlMain(data.sandbox_otp_hint) : data.sandbox_otp_hint}</strong>`;
+        const safeOtp = typeof escapeHtmlMain === 'function' ? escapeHtmlMain(data.sandbox_otp_hint) : String(data.sandbox_otp_hint);
+        hintBox.innerHTML = `<i class="fa-solid fa-key"></i> Chế độ Sandbox — Mã SmartOTP của bạn: <strong style="font-size:15px;letter-spacing:3px;color:#FFF;">${safeOtp}</strong>`;
         hintBox.style.display = "block";
       } else {
         hintBox.style.display = "none";

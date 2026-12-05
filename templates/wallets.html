@@ -1358,7 +1358,7 @@ async function saveWallet() {
     });
     const data = await res.json();
     if (!res.ok || !data.success) {
-      showError('add-wallet-error', data.message || 'Không thể tạo ví mới!');
+      showError('add-wallet-error', data.message || data.error || 'Không thể tạo ví mới!');
       return;
     }
     const saved = data.wallet ? normalizeWalletObj(data.wallet) : wallet;
@@ -1484,7 +1484,7 @@ async function updateWallet() {
     });
     const data = await res.json();
     if (!res.ok || !data.success) {
-      showError('edit-wallet-error', data.message || 'Không thể cập nhật ví!');
+      showError('edit-wallet-error', data.message || data.error || 'Không thể cập nhật ví!');
       return;
     }
 
@@ -1543,7 +1543,7 @@ async function doDeleteWallet(walletId) {
     const res = await fetch(`/api/wallets/${encodeURIComponent(walletId)}`, { method: 'DELETE' });
     const data = await res.json();
     if (!res.ok || !data.success) {
-      if (window.showToast) window.showToast(data.message || 'Không thể xóa ví!', 'error');
+      if (window.showToast) window.showToast(data.message || data.error || 'Không thể xóa ví!', 'error');
       return;
     }
     saveWallets(wallets.filter(x => x.id !== walletId));
@@ -1562,10 +1562,11 @@ function populateTransferDropdowns(wallets) {
   const toSel   = document.getElementById('transfer-to');
   if (!fromSel || !toSel) return;
 
-  /* Fix #8: luôn rebuild với số dư mới nhất */
-  const opts = wallets.map(w =>
-    `<option value="${escapeHtml(w.id)}">${escapeHtml(w.name)} (${formatVND(w.currentBalance)}đ)</option>`
-  ).join('');
+  /* Fix #8: luôn rebuild với số dư mới nhất (tôn trọng ẩn số dư NĐ 13) */
+  const opts = wallets.map(w => {
+    const balTxt = w.balanceHidden ? '•••••• Đã ẩn' : `${formatVND(w.currentBalance)}đ`;
+    return `<option value="${escapeHtml(w.id)}">${escapeHtml(w.name)} (${balTxt})</option>`;
+  }).join('');
   fromSel.innerHTML = opts || '<option value="">— Chưa có ví nào —</option>';
   toSel.innerHTML   = opts || '<option value="">— Chưa có ví nào —</option>';
   /* Mặc định chọn ví thứ 2 cho "đến" để tránh trùng với "từ" */
@@ -1619,7 +1620,7 @@ async function executeTransfer() {
     });
     const data = await res.json();
     if (!res.ok || !data.success) {
-      showError('transfer-error', data.message || 'Không thể thực hiện chuyển tiền!');
+      showError('transfer-error', data.message || data.error || 'Không thể thực hiện chuyển tiền!');
       return;
     }
     if (!from.balanceHidden) {
@@ -1978,12 +1979,13 @@ console.log("GĐ3 - Frontend scopes:", scopes);
         window.showToast(`Liên kết thành công với ${selectedObProvider.name}! Quyền hiệu lực 90 ngày.`, 'success');
       }
       if (data.wallet) {
+        const normWallet = normalizeWalletObj(data.wallet);
         const wallets = loadWallets();
-        const existingIdx = wallets.findIndex(w => w.id === data.wallet.id || (w.bankId && w.bankId === selectedObProvider.id));
+        const existingIdx = wallets.findIndex(w => w.id === normWallet.id || (w.bankId && w.bankId === selectedObProvider.id));
         if (existingIdx >= 0) {
-          wallets[existingIdx] = data.wallet;
+          wallets[existingIdx] = normWallet;
         } else {
-          wallets.unshift(data.wallet);
+          wallets.unshift(normWallet);
         }
         saveWallets(wallets);
       }

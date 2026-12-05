@@ -229,9 +229,20 @@
         });
     }
 
-    // Default to Expense tab
+    // Default to Expense tab & sync bucket when type changes
     document.addEventListener('DOMContentLoaded', () => {
         switchCategoryTab('EXPENSE');
+        const typeEl = document.getElementById('form-cat-type');
+        const bucketEl = document.getElementById('form-cat-bucket');
+        if (typeEl && bucketEl) {
+            typeEl.addEventListener('change', () => {
+                if (typeEl.value === 'INCOME') {
+                    bucketEl.value = 'INCOME';
+                } else if (bucketEl.value === 'INCOME') {
+                    bucketEl.value = 'WANTS';
+                }
+            });
+        }
     });
 
     function openAddCategoryModal() {

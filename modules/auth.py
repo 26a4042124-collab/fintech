@@ -19,7 +19,12 @@ from modules.database import (
     Wallet,
 )
 from modules.health_scoring import suggest_ratio_by_income
-from modules.open_banking import account_number_hmac, encrypt_access_token, encrypt_account_number
+from modules.open_banking import (
+    account_number_hmac,
+    decrypt_account_number,
+    encrypt_access_token,
+    encrypt_account_number,
+)
 from modules.audit_logger import log_action
 
 
@@ -95,10 +100,12 @@ def _user_dict(db, row):
     for budget in row.category_budgets:
         if budget.category:
             budgets[budget.category.category_name] = budget.amount_limit
+    norm_step = row.round_up_step if row.round_up_step in (10000, 50000) else 10000
     round_up = {
         "enabled": bool(row.round_up_enabled),
-        "step": row.round_up_step,
+        "step": norm_step,
         "accumulated_total": row.round_up_accumulated,
+        "accumulated": row.round_up_accumulated,
         "goal_id": row.round_up_goal_id,
         "target_goal_id": row.round_up_goal_id,
     }
@@ -117,7 +124,10 @@ def _user_dict(db, row):
             "E_WALLET": "ewallet",
             "CASH": "cash",
         }.get(str(wallet.wallet_type or "").upper(), "cash")
-        is_connected = bool(wallet.consent_id or wallet.connection_status == "CONNECTED")
+        is_connected = (
+            wallet.connection_status == "CONNECTED"
+            and (linked_c is None or linked_c.get("status") == "ACTIVE")
+        )
         wallets.append({
             "id": wallet.id,
             "name": wallet.wallet_name,
@@ -346,6 +356,9 @@ def register_user(phone, full_name, email, password, goals=None, monthly_income=
             wants_ratio=values[1],
             savings_ratio=values[2],
             onboarding_goals_json=json.dumps(goals or [], ensure_ascii=False),
+            round_up_enabled=1,
+            round_up_step=10000,
+            round_up_accumulated=0,
         )
         db.add(row)
         db.commit()
@@ -760,7 +773,9 @@ def admin_required(f):
             if is_api:
                 return jsonify({"success": False, "message": "Tài khoản đã bị khóa hoặc không tồn tại!"}), 403
             return redirect(url_for("login"))
-        session["user"] = sanitize_user(db_user)
+        compact_user = sanitize_user(db_user)
+        compact_user.pop("custom_transactions", None)
+        session["user"] = compact_user
         if db_user.get("role") != "admin":
             if is_api:
                 return jsonify({"success": False, "message": "Truy cập bị từ chối: Yêu cầu quyền Quản trị viên!"}), 403

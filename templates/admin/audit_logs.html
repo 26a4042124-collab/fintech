@@ -29,23 +29,21 @@
             <input type="text" id="log-search-input" class="form-control-admin" placeholder="Tìm theo người thực hiện, hành động, đối tượng..." style="padding-left: 2.2rem; width: 100%;">
         </div>
 
-        <select id="log-action-filter" class="form-control-admin" style="min-width: 180px;">
+        <select id="log-action-filter" class="form-control-admin" style="min-width: 210px;">
             <option value="ALL">Tất cả hành động</option>
-            <option value="Đăng nhập User">Đăng nhập User</option>
-            <option value="Đăng nhập Admin">Đăng nhập Admin</option>
-            <option value="Khóa tài khoản">Khóa tài khoản</option>
-            <option value="Mở khóa tài khoản">Mở khóa tài khoản</option>
-            <option value="Thay đổi vai trò">Thay đổi vai trò (Role)</option>
-            <option value="Đặt lại mật khẩu">Đặt lại mật khẩu</option>
-            <option value="Thêm danh mục">Thêm danh mục</option>
-            <option value="Chỉnh sửa danh mục">Chỉnh sửa danh mục</option>
-            <option value="Ẩn danh mục">Ẩn danh mục</option>
-            <option value="Lưu cài đặt hệ thống">Lưu cài đặt hệ thống</option>
+            {% set seen_actions = [] %}
+            {% for log in logs %}
+                {% if log.action and log.action not in seen_actions %}
+                    {% set _ = seen_actions.append(log.action) %}
+                    <option value="{{ log.action }}">{{ log.action }}</option>
+                {% endif %}
+            {% endfor %}
         </select>
 
         <select id="log-result-filter" class="form-control-admin" style="min-width: 140px;">
             <option value="ALL">Tất cả kết quả</option>
             <option value="Success">Thành công (Success)</option>
+            <option value="Fallback">Fallback (Offline)</option>
             <option value="Failed">Thất bại (Failed)</option>
         </select>
     </div>
@@ -82,8 +80,10 @@
                     <td>
                         {% if log.result == 'Success' %}
                         <span class="badge-status badge-active"><i class="fa-solid fa-check"></i> Success</span>
+                        {% elif log.result and log.result.startswith('Fallback') %}
+                        <span class="badge-status" style="background:rgba(245,158,11,0.16);color:#fbbf24;border:1px solid rgba(245,158,11,0.35);"><i class="fa-solid fa-bolt"></i> {{ log.result }}</span>
                         {% else %}
-                        <span class="badge-status badge-locked"><i class="fa-solid fa-xmark"></i> Failed</span>
+                        <span class="badge-status badge-locked"><i class="fa-solid fa-xmark"></i> {{ log.result or 'Failed' }}</span>
                         {% endif %}
                     </td>
                     <td style="color: #cbd5e1; font-size: 0.8rem; max-width: 380px;">{{ log.details }}</td>
@@ -124,8 +124,8 @@
             const details = row.getAttribute('data-details');
 
             const matchQuery = !query || actor.includes(query) || action.toLowerCase().includes(query) || target.includes(query) || details.includes(query);
-            const matchAction = actionVal === 'ALL' || action.includes(actionVal);
-            const matchResult = resultVal === 'ALL' || result === resultVal;
+            const matchAction = actionVal === 'ALL' || action === actionVal;
+            const matchResult = resultVal === 'ALL' || result === resultVal || (resultVal === 'Fallback' && result.startsWith('Fallback'));
 
             if (matchQuery && matchAction && matchResult) {
                 row.style.display = '';

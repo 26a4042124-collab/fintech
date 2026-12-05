@@ -183,6 +183,12 @@ def encrypt_account_number(account_number):
     return _fernet().encrypt(str(account_number).encode("utf-8"))
 
 
+def decrypt_account_number(encrypted_account_number):
+    if encrypted_account_number in (None, b""):
+        return None
+    return _fernet().decrypt(bytes(encrypted_account_number)).decode("utf-8")
+
+
 def account_number_hmac(provider_code, account_number):
     if account_number in (None, ""):
         return None

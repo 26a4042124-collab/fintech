@@ -29,7 +29,7 @@
         📅 {{ current_month_label or 'Tháng hiện tại' }}
       </div>
       <div style="background:var(--bg-card);border:1px solid var(--border);border-radius:20px;padding:6px 14px;font-size:12px;color:var(--text-muted);">
-        {{ transactions | length }} giao dịch
+        {{ health.scoped_transactions_count if health and health.scoped_transactions_count is defined else (transactions | length) }} giao dịch
       </div>
     </div>
 

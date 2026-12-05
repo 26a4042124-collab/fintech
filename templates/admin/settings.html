@@ -62,7 +62,7 @@
                     Thời gian hiệu lực phiên đăng nhập (Session Timeout):
                 </label>
                 <div style="display: flex; align-items: center; gap: 0.5rem;">
-                    <input type="number" id="setting-session-timeout" class="form-control-admin" style="width: 100%;" value="{{ settings.session_timeout_minutes }}" min="15" max="1440">
+                    <input type="number" id="setting-session-timeout" class="form-control-admin" style="width: 100%;" value="{{ settings.session_timeout_minutes }}" min="5" max="1440">
                     <span style="font-size: 0.8rem; color: #94a3b8;">phút</span>
                 </div>
             </div>
@@ -72,7 +72,7 @@
                     Chính sách độ dài mật khẩu tối thiểu:
                 </label>
                 <div style="display: flex; align-items: center; gap: 0.5rem;">
-                    <input type="number" id="setting-min-pwd-len" class="form-control-admin" style="width: 100%;" value="{{ settings.min_password_length }}" min="6" max="20">
+                    <input type="number" id="setting-min-pwd-len" class="form-control-admin" style="width: 100%;" value="{{ settings.min_password_length }}" min="4" max="32">
                     <span style="font-size: 0.8rem; color: #94a3b8;">ký tự</span>
                 </div>
             </div>

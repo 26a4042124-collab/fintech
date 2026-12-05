@@ -531,7 +531,7 @@ class TestFinLabFixes(unittest.TestCase):
         import base64
         import io
         from PIL import Image
-        from modules.database import AuditLog, Transaction, Wallet, session_scope
+        from modules.database import AuditLog, Transaction, User, Wallet, session_scope
 
         # Tạo ảnh JPEG hợp lệ nhỏ trong bộ nhớ
         buf = io.BytesIO()
@@ -556,6 +556,7 @@ class TestFinLabFixes(unittest.TestCase):
         wallet_id = "W_OB_VCB_1028475938"
         with session_scope() as db:
             orig_bal = db.query(Wallet).filter_by(id=wallet_id).first().current_balance
+            orig_ru_acc = db.get(User, "usr_001").round_up_accumulated
 
         created_ref = None
         app.config["TESTING"] = True
@@ -627,6 +628,10 @@ class TestFinLabFixes(unittest.TestCase):
                         self.assertIsNotNone(t.category_id, "OCR transaction must have valid category_id")
                     w_after = db.query(Wallet).filter_by(id=wallet_id).first()
                     self.assertEqual(w_after.current_balance, orig_bal - 95000)
+                    ocr_aud = db.query(AuditLog).filter(AuditLog.target.like(f"%{created_ref}%")).first()
+                    self.assertIsNotNone(ocr_aud)
+                    self.assertNotIn("T", ocr_aud.timestamp)
+                    self.assertEqual(ocr_aud.user_id, "usr_001")
         finally:
             # Rollback sạch để giữ nguyên trạng thái baseline 35 giao dịch
             with session_scope() as db:
@@ -637,6 +642,9 @@ class TestFinLabFixes(unittest.TestCase):
                 w_row = db.query(Wallet).filter_by(id=wallet_id).first()
                 if w_row:
                     w_row.current_balance = orig_bal
+                u_row = db.get(User, "usr_001")
+                if u_row:
+                    u_row.round_up_accumulated = orig_ru_acc
 
     def test_18_open_banking_connect_preserves_existing_wallets_and_consent_enforcement(self):
         """Kiểm chứng connect Open Banking không xóa ví cũ, bật/tắt scope & chặn sync khi revoke."""
@@ -951,6 +959,516 @@ class TestFinLabFixes(unittest.TestCase):
         self.assertNotIn("minh1234", masked)
         self.assertNotIn("123456789", masked)
         self.assertIn("500,000đ", masked)
+
+    def test_24_register_full_flow_and_duplicate_guards(self):
+        """Kiểm chứng toàn bộ luồng đăng ký 4 bước (email -> OTP -> create -> goals -> login), readonly email & round_up_step=10000."""
+        import app as finlab_app
+        from modules.database import AuditLog, SessionLocal, User
+
+        client = finlab_app.app.test_client()
+        test_email = "test_audit_reg_24@finlab.local"
+        test_phone = "0909887766"
+        created_uid = None
+        orig_mail_sender = os.environ.get("MAIL_SENDER")
+        os.environ["MAIL_SENDER"] = ""  # dùng dev mode không gửi SMTP thật
+        try:
+            # 1. Trùng email đã có -> báo lỗi ngay bước 1
+            with SessionLocal() as db:
+                existing_u = db.get(User, "usr_001")
+                existing_email = existing_u.email
+                existing_phone = existing_u.phone
+
+            r_dup = client.post("/register", data={"email": existing_email})
+            self.assertEqual(r_dup.status_code, 200)
+            self.assertIn("đã được đăng ký", r_dup.get_data(as_text=True))
+
+            # 2. Bước 1: Đăng ký email mới -> sinh OTP trong REG_OTP_STORE
+            r1 = client.post("/register", data={"email": test_email})
+            self.assertEqual(r1.status_code, 302)
+            self.assertIn("/register/otp", r1.headers.get("Location", ""))
+
+            with client.session_transaction() as sess:
+                token = sess.get("reg_otp_token")
+            self.assertIsNotNone(token)
+            otp_code = finlab_app.REG_OTP_STORE[token]["otp"]
+
+            # 3. Bước 2: Nhập sai OTP -> báo lỗi, nhập đúng -> redirect /register/create
+            r2_bad = client.post("/register/otp", data={"action": "verify", "otp": "000000"})
+            self.assertEqual(r2_bad.status_code, 200)
+            r2_ok = client.post("/register/otp", data={"action": "verify", "otp": otp_code})
+            self.assertEqual(r2_ok.status_code, 302)
+            self.assertIn("/register/create", r2_ok.headers.get("Location", ""))
+
+            # 4. Bước 3: GET /register/create phải có readonly email & minlength động
+            r3_get = client.get("/register/create")
+            html3 = r3_get.get_data(as_text=True)
+            self.assertIn("readonly", html3)
+            self.assertIn(test_email, html3)
+
+            # Trùng SĐT tại bước 3 phải bị chặn ngay
+            if existing_phone:
+                r3_dup_phone = client.post("/register/create", data={
+                    "full_name": "Test User 24",
+                    "email": test_email,
+                    "phone": existing_phone,
+                    "password": "TestPass24!",
+                    "confirm_password": "TestPass24!",
+                })
+                self.assertEqual(r3_dup_phone.status_code, 200)
+                self.assertIn("đã được đăng ký", r3_dup_phone.get_data(as_text=True))
+
+            r3_ok = client.post("/register/create", data={
+                "full_name": "Test User 24",
+                "email": test_email,
+                "phone": test_phone,
+                "password": "TestPass24!",
+                "confirm_password": "TestPass24!",
+            })
+            self.assertEqual(r3_ok.status_code, 302)
+            self.assertIn("/register/goals", r3_ok.headers.get("Location", ""))
+
+            # 5. Bước 4: Tỷ lệ sai (!= 100%) bị chặn; tỷ lệ đúng tạo user thành công
+            r4_bad = client.post("/register/goals", data={
+                "monthly_income": "15000000",
+                "ratio_needs": "60", "ratio_wants": "30", "ratio_savings": "20",
+            })
+            self.assertEqual(r4_bad.status_code, 200)
+            self.assertIn("100%", r4_bad.get_data(as_text=True))
+
+            r4_ok = client.post("/register/goals", data={
+                "goals": ["record", "saving"],
+                "monthly_income": "15000000",
+                "ratio_needs": "55", "ratio_wants": "25", "ratio_savings": "20",
+            })
+            self.assertEqual(r4_ok.status_code, 302)
+            self.assertIn("/login", r4_ok.headers.get("Location", ""))
+
+            with SessionLocal() as db:
+                new_u = db.query(User).filter(User.email == test_email).first()
+                self.assertIsNotNone(new_u)
+                created_uid = new_u.id
+                self.assertEqual(new_u.round_up_step, 10000)
+                self.assertEqual(new_u.monthly_income, 15000000)
+                self.assertEqual((new_u.needs_ratio, new_u.wants_ratio, new_u.savings_ratio), (55, 25, 20))
+
+            # 6. Đăng nhập thành công bằng email mới & vào được /notifications (empty state)
+            r_login = client.post("/login", data={"username": test_email, "password": "TestPass24!"})
+            self.assertEqual(r_login.status_code, 302)
+            self.assertIn("/dashboard", r_login.headers.get("Location", ""))
+            r_notif = client.get("/notifications")
+            self.assertEqual(r_notif.status_code, 200)
+            self.assertIn("notif-empty-state", r_notif.get_data(as_text=True))
+        finally:
+            if orig_mail_sender is None:
+                os.environ.pop("MAIL_SENDER", None)
+            else:
+                os.environ["MAIL_SENDER"] = orig_mail_sender
+            if created_uid:
+                with SessionLocal() as db:
+                    u_del = db.get(User, created_uid)
+                    if u_del:
+                        db.query(AuditLog).filter(AuditLog.actor_name == u_del.username).delete()
+                        db.delete(u_del)
+                    db.commit()
+
+    def test_25_profile_update_change_password_and_min_pwd_policy(self):
+        """Kiểm chứng cập nhật hồ sơ, đổi mật khẩu theo chính sách min_password_length và Consent Center có PIS toggle."""
+        import app as finlab_app
+        from modules.auth import authenticate_user, get_user_by_id, reset_user_password, sanitize_user
+        from modules.database import AuditLog, SessionLocal, User
+
+        client = finlab_app.app.test_client()
+        with SessionLocal() as db:
+            u0 = db.get(User, "usr_002")
+            orig = (u0.full_name, u0.email, u0.phone, u0.occupation, u0.monthly_income, u0.password_hash, u0.password_salt)
+            other_email = db.get(User, "usr_001").email
+
+        try:
+            with client.session_transaction() as sess:
+                sess["user"] = finlab_app._compact_session_user(sanitize_user(get_user_by_id("usr_002")))
+
+            # Trang /profile phải chứa PIS scope toggle và MIN_PWD_LEN
+            r_pg = client.get("/profile")
+            self.assertEqual(r_pg.status_code, 200)
+            pg_html = r_pg.get_data(as_text=True)
+            self.assertIn("initiate_payment", pg_html)
+            self.assertIn("MIN_PWD_LEN", pg_html)
+
+            # Chặn trùng email người khác & chặn thu nhập <= 0
+            r_dup = client.post("/api/profile/update", json={"email": other_email})
+            self.assertEqual(r_dup.status_code, 400)
+            r_bad_inc = client.post("/api/profile/update", json={"monthly_income": 0})
+            self.assertEqual(r_bad_inc.status_code, 400)
+
+            # Cập nhật hợp lệ
+            r_ok = client.post("/api/profile/update", json={
+                "full_name": "Demo Updated",
+                "occupation": "Kỹ sư FinTech",
+                "monthly_income": 22000000,
+            })
+            self.assertEqual(r_ok.status_code, 200)
+            self.assertEqual(r_ok.get_json()["status"], "success")
+            self.assertEqual(get_user_by_id("usr_002")["monthly_income"], 22000000)
+
+            # Đổi mật khẩu: sai MK cũ -> 400; MK mới quá ngắn -> 400; hợp lệ -> 200
+            r_pw_short = client.post("/api/profile/change-password", json={"old_password": "123", "new_password": "abc"})
+            self.assertEqual(r_pw_short.status_code, 400)
+            r_pw_wrong = client.post("/api/profile/change-password", json={"old_password": "wrong", "new_password": "NewPass25!"})
+            self.assertEqual(r_pw_wrong.status_code, 400)
+            r_pw_ok = client.post("/api/profile/change-password", json={"old_password": "123", "new_password": "NewPass25!"})
+            self.assertEqual(r_pw_ok.status_code, 200)
+            self.assertTrue(authenticate_user("demo", "NewPass25!", log_event=False)["success"])
+        finally:
+            with SessionLocal() as db:
+                u = db.get(User, "usr_002")
+                u.full_name, u.email, u.phone, u.occupation, u.monthly_income, u.password_hash, u.password_salt = orig
+                db.query(AuditLog).filter(AuditLog.actor_name == "demo", AuditLog.action.in_(["Cập nhật thông tin cá nhân", "Đổi mật khẩu tài khoản"])).delete()
+                db.commit()
+
+    def test_26_budgets_ratio_suggestion_category_limits_and_locked_guard(self):
+        """Kiểm chứng Budgets CRUD, tự chia tỷ lệ, gợi ý theo thu nhập và chặn tài khoản bị khóa ở mọi API."""
+        import app as finlab_app
+        from modules.auth import get_user_by_id, sanitize_user
+        from modules.database import AuditLog, SessionLocal, User
+
+        client = finlab_app.app.test_client()
+        with SessionLocal() as db:
+            u0 = db.get(User, "usr_002")
+            orig_ratio = (u0.needs_ratio, u0.wants_ratio, u0.savings_ratio, u0.monthly_income, u0.status)
+            orig_budgets = {b.category.category_name: b.amount_limit for b in u0.category_budgets if b.category}
+
+        try:
+            with client.session_transaction() as sess:
+                sess["user"] = finlab_app._compact_session_user(sanitize_user(get_user_by_id("usr_002")))
+
+            # 1. Gợi ý theo thu nhập
+            r_sug = client.get("/api/user/budget-suggestion?income=30000000")
+            self.assertEqual(r_sug.status_code, 200)
+            self.assertEqual(r_sug.get_json()["suggestion"]["savings"], 35)
+
+            # 2. Tự chia tỷ lệ: tổng != 100 -> 400; tổng == 100 -> 200
+            r_bad = client.post("/api/user/budget-ratio", json={"needs": 50, "wants": 30, "savings": 10})
+            self.assertEqual(r_bad.status_code, 400)
+            r_good = client.post("/api/user/budget-ratio", json={"needs": 45, "wants": 25, "savings": 30, "monthly_income": 25000000})
+            self.assertEqual(r_good.status_code, 200)
+            self.assertTrue(r_good.get_json()["success"])
+
+            # 3. Cập nhật hạn mức danh mục (/api/budgets/update & /api/user/category-budgets)
+            r_b_bad = client.post("/api/budgets/update", json={"category": "Danh mục không tồn tại", "limit": 1000000})
+            self.assertEqual(r_b_bad.status_code, 400)
+            r_b_ok = client.post("/api/budgets/update", json={"category": "Mua sắm cá nhân", "limit": 2500000})
+            self.assertEqual(r_b_ok.status_code, 200)
+            self.assertEqual(get_user_by_id("usr_002")["category_budgets"].get("Mua sắm cá nhân"), 2500000)
+
+            r_cb = client.post("/api/user/category-budgets", json={"Ăn uống & Cà phê ngoài": 3200000})
+            self.assertEqual(r_cb.status_code, 200)
+            self.assertEqual(get_user_by_id("usr_002")["category_budgets"].get("Ăn uống & Cà phê ngoài"), 3200000)
+
+            # 4. Khóa user -> mọi API kể cả budget-ratio, budget-suggestion, pis/create đều phải trả 401!
+            with SessionLocal() as db:
+                db.get(User, "usr_002").status = "locked"
+                db.commit()
+            for ep, method in [
+                ("/api/user/budget-ratio", "POST"),
+                ("/api/user/budget-suggestion", "GET"),
+                ("/api/pis/create", "POST"),
+                ("/api/pis/confirm", "POST"),
+            ]:
+                with client.session_transaction() as sess:
+                    sess["user"] = {"id": "usr_002", "username": "demo", "role": "user"}
+                resp = client.post(ep, json={}) if method == "POST" else client.get(ep)
+                self.assertEqual(resp.status_code, 401, f"Locked user must get 401 on {ep}")
+        finally:
+            with SessionLocal() as db:
+                u = db.get(User, "usr_002")
+                u.needs_ratio, u.wants_ratio, u.savings_ratio, u.monthly_income, u.status = orig_ratio
+                db.query(AuditLog).filter(
+                    AuditLog.actor_name == "demo",
+                    AuditLog.action.in_(["Tự chia ngân sách theo thu nhập", "Điều chỉnh hạn mức danh mục", "Cập nhật hạn mức chi tiêu"]),
+                ).delete()
+                db.commit()
+            from modules.auth import update_user_field
+            update_user_field("usr_002", "category_budgets", orig_budgets)
+
+    def test_27_goals_crud_acid_wallet_deposit_and_roundup_ui_sync(self):
+        """Kiểm chứng Goals CRUD, nạp tiền trừ ví ACID, đồng bộ hiển thị accumulated_total của Heo đất và đổ tiền lẻ."""
+        import app as finlab_app
+        from modules.auth import get_user_by_id, sanitize_user
+        from modules.database import AuditLog, SavingsGoal, SessionLocal, Transaction, User, Wallet
+
+        client = finlab_app.app.test_client()
+        created_goal_id = None
+        with SessionLocal() as db:
+            u0 = db.get(User, "usr_001")
+            orig_ru = (u0.round_up_enabled, u0.round_up_step, u0.round_up_accumulated, u0.round_up_goal_id)
+            w0 = db.query(Wallet).filter(Wallet.user_id == "usr_001", Wallet.connection_status != "ARCHIVED").first()
+            orig_w_id, orig_w_bal = w0.id, w0.current_balance
+            before_txn_ids = {t.id for t in db.query(Transaction.id).all()}
+
+        try:
+            with client.session_transaction() as sess:
+                sess["user"] = finlab_app._compact_session_user(sanitize_user(get_user_by_id("usr_001")))
+
+            # 1. Tạo mục tiêu mới
+            r_add = client.post("/api/goals", json={
+                "name": "Quỹ Test Audit 27",
+                "target": 5000000,
+                "current": 200000,
+                "deadline": "2027-06",
+                "icon": "laptop",
+                "color": "#2563EB",
+            })
+            self.assertEqual(r_add.status_code, 200)
+            created_goal_id = r_add.get_json()["goal"]["id"]
+
+            # 2. Nạp tiền vào mục tiêu CÓ trừ ví nguồn (ACID)
+            r_dep = client.post(f"/api/goals/{created_goal_id}/deposit", json={
+                "amount": 300000,
+                "wallet_id": orig_w_id,
+            })
+            self.assertEqual(r_dep.status_code, 200)
+            self.assertEqual(r_dep.get_json()["goal"]["current_amount"], 500000)
+            with SessionLocal() as db:
+                self.assertEqual(db.get(Wallet, orig_w_id).current_balance, orig_w_bal - 300000)
+
+            # 3. Kiểm tra trang /goals hiển thị đúng accumulated_total (không bị lỗi ru_cfg.accumulated Undefined)
+            with SessionLocal() as db:
+                db.get(User, "usr_001").round_up_accumulated = 27000
+                db.commit()
+            r_goals_pg = client.get("/goals")
+            self.assertEqual(r_goals_pg.status_code, 200)
+            self.assertIn("27,000đ", r_goals_pg.get_data(as_text=True))
+
+            # 4. Đổ tiền lẻ Heo đất vào mục tiêu mới -> accumulated_total về 0 và UI hiện 0đ
+            r_ru = client.post("/api/user/round-up/transfer", json={"goal_id": created_goal_id})
+            self.assertEqual(r_ru.status_code, 200)
+            self.assertEqual(r_ru.get_json()["accumulated_total"], 0)
+            r_goals_after = client.get("/goals")
+            self.assertIn('id="ru-accumulated-display">0đ<', r_goals_after.get_data(as_text=True))
+
+            # 5. Xóa mục tiêu
+            r_del = client.delete(f"/api/goals/{created_goal_id}")
+            self.assertEqual(r_del.status_code, 200)
+            created_goal_id = None
+        finally:
+            with SessionLocal() as db:
+                if created_goal_id:
+                    g = db.get(SavingsGoal, created_goal_id)
+                    if g:
+                        db.delete(g)
+                u = db.get(User, "usr_001")
+                u.round_up_enabled, u.round_up_step, u.round_up_accumulated, u.round_up_goal_id = orig_ru
+                w = db.get(Wallet, orig_w_id)
+                if w:
+                    w.current_balance = orig_w_bal
+                for tid in {t.id for t in db.query(Transaction.id).all()} - before_txn_ids:
+                    t = db.get(Transaction, tid)
+                    if t:
+                        db.delete(t)
+                db.query(AuditLog).filter(AuditLog.target.in_(["Quỹ Test Audit 27"])).delete()
+                db.commit()
+
+    def test_28_wallets_crud_transfer_consent_revoke_and_decrypt(self):
+        """Kiểm chứng Wallet CRUD (có cả error/message), chuyển ví ACID từ /api/wallets/transfer & /add-transaction TRANSFER, decrypt_account_number và UI revoke consent."""
+        import app as finlab_app
+        from modules.auth import get_user_by_id, sanitize_user
+        from modules.open_banking import decrypt_account_number, encrypt_account_number
+        from modules.database import AuditLog, BankConsent, SessionLocal, Transaction, Wallet
+
+        # 1. Kiểm tra decrypt_account_number hoạt động chính xác
+        enc = encrypt_account_number("1028475938")
+        self.assertEqual(decrypt_account_number(enc), "1028475938")
+
+        client = finlab_app.app.test_client()
+        created_w_ids = []
+        with SessionLocal() as db:
+            before_txn_ids = {t.id for t in db.query(Transaction.id).all()}
+            c0 = db.query(BankConsent).filter(BankConsent.user_id == "usr_001", BankConsent.status == "ACTIVE").first()
+            orig_cid = c0.consent_id if c0 else None
+            orig_c_scopes = c0.scopes if c0 else None
+
+        try:
+            with client.session_transaction() as sess:
+                sess["user"] = finlab_app._compact_session_user(sanitize_user(get_user_by_id("usr_001")))
+
+            # 2. Validation lỗi phải trả cả 'error' và 'message'
+            r_bad_w = client.post("/api/wallets", json={"name": ""})
+            self.assertEqual(r_bad_w.status_code, 400)
+            self.assertTrue(r_bad_w.get_json().get("message"))
+            self.assertTrue(r_bad_w.get_json().get("error"))
+
+            # 3. Tạo 2 ví thủ công -> sửa -> chuyển nội bộ qua /api/wallets/transfer -> chuyển qua /add-transaction TRANSFER
+            r_w1 = client.post("/api/wallets", json={"name": "Ví Audit A", "type": "cash", "initialBalance": 1000000})
+            r_w2 = client.post("/api/wallets", json={"name": "Ví Audit B", "type": "cash", "initialBalance": 500000})
+            self.assertEqual(r_w1.status_code, 201)
+            self.assertEqual(r_w2.status_code, 201)
+            w1_id = r_w1.get_json()["wallet"]["id"]
+            w2_id = r_w2.get_json()["wallet"]["id"]
+            created_w_ids.extend([w1_id, w2_id])
+
+            r_upd = client.put(f"/api/wallets/{w1_id}", json={"name": "Ví Audit A1", "currentBalance": 1200000})
+            self.assertEqual(r_upd.status_code, 200)
+
+            r_trf_bad = client.post("/api/wallets/transfer", json={"fromId": w1_id, "toId": w2_id, "amount": 99999999})
+            self.assertEqual(r_trf_bad.status_code, 400)
+            self.assertTrue(r_trf_bad.get_json().get("message"))
+
+            r_trf = client.post("/api/wallets/transfer", json={"fromId": w1_id, "toId": w2_id, "amount": 200000})
+            self.assertEqual(r_trf.status_code, 200)
+            self.assertEqual(r_trf.get_json()["fromBalance"], 1000000)
+            self.assertEqual(r_trf.get_json()["toBalance"], 700000)
+
+            # Chuyển qua form /add-transaction tab TRANSFER -> trừ A1 và cộng B!
+            r_form_trf = client.post("/add-transaction", data={
+                "type": "TRANSFER",
+                "amount": "150000",
+                "bank": "Ví Audit A1",
+                "to_bank": "Ví Audit B",
+                "note": "Chuyển thử tab transfer",
+                "date": "2026-12-04",
+            })
+            self.assertEqual(r_form_trf.status_code, 302)
+            with SessionLocal() as db:
+                self.assertEqual(db.get(Wallet, w1_id).current_balance, 850000)
+                self.assertEqual(db.get(Wallet, w2_id).current_balance, 850000)
+
+            # 4. Revoke consent -> managementMode phải thành 'manual' và connectionStatus == 'DISCONNECTED'
+            if orig_cid:
+                r_rev = client.post("/api/consent/revoke", json={"consent_id": orig_cid})
+                self.assertEqual(r_rev.status_code, 200)
+                u_after_rev = get_user_by_id("usr_001")
+                rev_w = next((w for w in u_after_rev["wallets"] if w.get("consentId") == orig_cid), None)
+                if rev_w:
+                    self.assertEqual(rev_w["connectionStatus"], "DISCONNECTED")
+                    self.assertEqual(rev_w["managementMode"], "manual")
+                # Cấp lại quyền
+                r_reauth = client.post("/api/consent/reauthorize", json={"consent_id": orig_cid})
+                self.assertEqual(r_reauth.status_code, 200)
+                u_after_re = get_user_by_id("usr_001")
+                re_w = next((w for w in u_after_re["wallets"] if w.get("consentId") == orig_cid), None)
+                if re_w:
+                    self.assertEqual(re_w["connectionStatus"], "CONNECTED")
+                    self.assertEqual(re_w["managementMode"], "connect")
+
+            # Xóa ví
+            for wid in created_w_ids:
+                self.assertEqual(client.delete(f"/api/wallets/{wid}").status_code, 200)
+        finally:
+            with SessionLocal() as db:
+                for tid in {t.id for t in db.query(Transaction.id).all()} - before_txn_ids:
+                    t = db.get(Transaction, tid)
+                    if t:
+                        db.delete(t)
+                for wid in created_w_ids:
+                    w = db.get(Wallet, wid)
+                    if w:
+                        db.delete(w)
+                if orig_cid and orig_c_scopes is not None:
+                    c = db.get(BankConsent, orig_cid)
+                    if c:
+                        c.status = "ACTIVE"
+                        c.scopes = orig_c_scopes
+                    for w in db.query(Wallet).filter_by(consent_id=orig_cid).all():
+                        w.connection_status = "CONNECTED"
+                db.query(AuditLog).filter(AuditLog.target.like("%Ví Audit%")).delete()
+                db.commit()
+
+    def test_29_dashboard_analytics_ai_categorize_webhook_and_qr(self):
+        """Kiểm chứng đồng bộ tháng Dashboard/Analytics, /api/ai/categorize, /api/sync-bank, /mobile-access và /qr."""
+        import app as finlab_app
+        from modules.auth import get_user_by_id, sanitize_user
+
+        client = finlab_app.app.test_client()
+        with client.session_transaction() as sess:
+            sess["user"] = finlab_app._compact_session_user(sanitize_user(get_user_by_id("usr_001")))
+
+        # 1. /api/ai/categorize: nhận diện chi tiêu + trích xuất số tiền 45k & 1.5tr
+        r_ai1 = client.post("/api/ai/categorize", json={"description": "Cà phê Highlands 45k", "type": "OUTFLOW"})
+        self.assertEqual(r_ai1.status_code, 200)
+        d1 = r_ai1.get_json()
+        self.assertEqual(d1["category"], "Cà phê")
+        self.assertEqual(d1["suggested_amount"], 45000)
+
+        r_ai2 = client.post("/api/ai/categorize", json={"description": "Lương công ty 1.5tr", "type": "INFLOW"})
+        self.assertEqual(r_ai2.status_code, 200)
+        d2 = r_ai2.get_json()
+        self.assertEqual(d2["category"], "Tiền lương")
+        self.assertEqual(d2["suggested_amount"], 1500000)
+
+        # 2. /api/sync-bank cho ngân hàng đang có consent ACTIVE
+        r_sync = client.post("/api/sync-bank", json={"bank": "VCB"})
+        self.assertEqual(r_sync.status_code, 200)
+        self.assertTrue(r_sync.get_json()["success"])
+
+        # 3. /mobile-access & /qr
+        r_mob = client.get("/mobile-access")
+        self.assertEqual(r_mob.status_code, 200)
+        r_qr = client.get("/qr")
+        self.assertIn(r_qr.status_code, (200, 501))
+        if r_qr.status_code == 200:
+            self.assertEqual(r_qr.mimetype, "image/png")
+
+    def test_30_admin_portal_categories_settings_and_audit_logs(self):
+        """Kiểm chứng Admin Categories CRUD + ràng buộc type/bucket, Settings validation bounds, và Audit Logs export."""
+        import app as finlab_app
+        from modules.auth import get_user_by_id, sanitize_user
+        from modules.database import AuditLog, Category, SessionLocal
+
+        client = finlab_app.app.test_client()
+        orig_settings = finlab_app.load_system_settings()
+        created_cat_id = None
+
+        try:
+            with client.session_transaction() as sess:
+                sess["user"] = finlab_app._compact_session_user(sanitize_user(get_user_by_id("usr_admin")))
+
+            # 1. Không cho phép tạo danh mục EXPENSE với bucket INCOME
+            r_bad_cat = client.post("/admin/api/categories", json={
+                "name": "Test Bad Bucket", "type": "EXPENSE", "bucket": "INCOME",
+            })
+            self.assertEqual(r_bad_cat.status_code, 400)
+
+            # 2. Tạo danh mục INCOME tự ép bucket=INCOME -> sửa -> ẩn -> hiện
+            r_add_cat = client.post("/admin/api/categories", json={
+                "name": "Test Audit Income 30", "type": "INCOME", "bucket": "WANTS", "keywords": ["TESTINC30"],
+            })
+            self.assertEqual(r_add_cat.status_code, 200)
+            cat_obj = r_add_cat.get_json()["category"]
+            created_cat_id = cat_obj["id"]
+            self.assertEqual(cat_obj["bucket"], "INCOME")
+
+            r_toggle = client.post(f"/admin/api/categories/{created_cat_id}/toggle-hidden")
+            self.assertEqual(r_toggle.status_code, 200)
+            self.assertTrue(r_toggle.get_json()["is_hidden"])
+
+            # 3. Settings validation bounds (timeout < 5 hoặc min_pwd < 4 -> 400)
+            r_set_bad = client.post("/admin/api/settings", json={"session_timeout_minutes": 2, "min_password_length": 6})
+            self.assertEqual(r_set_bad.status_code, 400)
+            r_set_ok = client.post("/admin/api/settings", json={
+                "app_name": orig_settings.get("app_name", "FinLab"),
+                "currency": orig_settings.get("currency", "VNĐ"),
+                "date_format": orig_settings.get("date_format", "DD/MM/YYYY"),
+                "session_timeout_minutes": 45,
+                "min_password_length": 6,
+                "open_banking_sandbox": True,
+            })
+            self.assertEqual(r_set_ok.status_code, 200)
+
+            # 4. Audit logs page & export JSON
+            r_logs = client.get("/admin/audit-logs")
+            self.assertEqual(r_logs.status_code, 200)
+            r_exp = client.get("/admin/api/audit-logs/export")
+            self.assertEqual(r_exp.status_code, 200)
+            self.assertIsInstance(r_exp.get_json(), list)
+        finally:
+            finlab_app.save_system_settings(orig_settings)
+            if created_cat_id:
+                with SessionLocal() as db:
+                    c = db.get(Category, created_cat_id)
+                    if c:
+                        db.delete(c)
+                    db.query(AuditLog).filter(AuditLog.target.like(f"%{created_cat_id}%")).delete()
+                    db.commit()
 
 
 if __name__ == "__main__":

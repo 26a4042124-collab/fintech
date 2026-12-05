@@ -194,8 +194,10 @@
                     <td>
                         {% if log.result == 'Success' %}
                         <span class="badge-status badge-active"><i class="fa-solid fa-check"></i> Success</span>
+                        {% elif log.result and log.result.startswith('Fallback') %}
+                        <span class="badge-status" style="background:rgba(245,158,11,0.16);color:#fbbf24;border:1px solid rgba(245,158,11,0.35);"><i class="fa-solid fa-bolt"></i> {{ log.result }}</span>
                         {% else %}
-                        <span class="badge-status badge-locked"><i class="fa-solid fa-xmark"></i> Failed</span>
+                        <span class="badge-status badge-locked"><i class="fa-solid fa-xmark"></i> {{ log.result or 'Failed' }}</span>
                         {% endif %}
                     </td>
                     <td style="color: #94a3b8; font-size: 0.8rem; max-width: 320px;">{{ log.details }}</td>
@@ -283,7 +285,7 @@
                     labels: Object.keys(bankDistData),
                     datasets: [{
                         data: Object.values(bankDistData),
-                        backgroundColor: ['#006837', '#E31B23', '#002060', '#f59e0b'],
+                        backgroundColor: ['#006837', '#E31B23', '#002060', '#00558F', '#007A3D', '#005BAA', '#A50064', '#0068FF', '#EE4D2D'],
                         borderWidth: 2,
                         borderColor: '#131c2e'
                     }]

@@ -134,6 +134,20 @@
                   <span class="slider"></span>
                 </label>
               </div>
+
+              <div class="consent-scope-item">
+                <div class="cs-label">
+                  <strong>Khởi tạo thanh toán PIS (Auto-Save)</strong>
+                  <small>Trích tiết kiệm tự động qua xác thực SmartOTP 6 số</small>
+                </div>
+                <label class="switch-toggle">
+                  <input type="checkbox" {% if 'initiate_payment' in (c.scopes or []) %}checked{% endif %}
+                    {% if c.status != 'ACTIVE' %}disabled{% endif %}
+                    data-consent-id="{{ c.consent_id }}" data-scope="initiate_payment"
+                    onchange="toggleConsentScope(this.dataset.consentId, this.dataset.scope, this)">
+                  <span class="slider"></span>
+                </label>
+              </div>
             </div>
 
             <!-- Action buttons -->
@@ -322,7 +336,7 @@
         </div>
         <div class="form-group mb-10">
           <label class="form-label">Mật khẩu mới <span class="required">*</span></label>
-          <input type="password" class="form-input" id="sec-new-pass" placeholder="Tối thiểu 4 ký tự">
+          <input type="password" class="form-input" id="sec-new-pass" placeholder="Tối thiểu {{ min_pwd_len or 6 }} ký tự" minlength="{{ min_pwd_len or 6 }}">
         </div>
         <div class="form-group mb-4">
           <label class="form-label">Xác nhận mật khẩu mới <span class="required">*</span></label>
@@ -625,36 +639,46 @@ async function saveProfileChanges() {
   const email = document.getElementById('edit-profile-email').value.trim();
   const phone = document.getElementById('edit-profile-phone').value.trim();
   const occupation = document.getElementById('edit-profile-occupation').value.trim();
-  const income = parseFloat(document.getElementById('edit-profile-income').value) || 0;
+  const rawIncome = document.getElementById('edit-profile-income').value.trim();
+  const income = rawIncome !== '' ? parseFloat(rawIncome) : null;
 
   if (!fullName || !email) {
     if (window.showToast) window.showToast('Vui lòng nhập họ tên và email!', 'error');
+    return;
+  }
+  if (income !== null && (isNaN(income) || income <= 0)) {
+    if (window.showToast) window.showToast('Thu nhập hàng tháng phải lớn hơn 0đ!', 'error');
     return;
   }
 
   const btn = document.getElementById('btn-save-profile');
   if (btn) { btn.disabled = true; btn.textContent = 'Đang lưu...'; }
 
+  const payload = {
+    full_name: fullName,
+    email: email,
+    phone: phone,
+    occupation: occupation
+  };
+  if (income !== null) payload.monthly_income = income;
+
   try {
     const res = await fetch('/api/profile/update', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        full_name: fullName,
-        email: email,
-        phone: phone,
-        occupation: occupation,
-        monthly_income: income
-      })
+      body: JSON.stringify(payload)
     });
     const data = await res.json();
     if (res.ok && data.status === 'success') {
       if (window.showToast) window.showToast('Cập nhật thông tin thành công!', 'success');
       const nameTextEl = document.getElementById('user-display-name-text');
       if (nameTextEl) nameTextEl.textContent = fullName;
-      document.getElementById('user-display-meta').textContent = `${email} • ${occupation}`;
-      const savedIncome = (data.user && data.user.monthly_income !== undefined) ? Number(data.user.monthly_income) : income;
-      document.getElementById('user-display-income').textContent = `💰 Thu nhập: ${savedIncome.toLocaleString('vi-VN')}đ/tháng`;
+      const savedOcc = (data.user && data.user.occupation) ? data.user.occupation : (occupation || 'Cá nhân');
+      document.getElementById('user-display-meta').textContent = `${email} • ${savedOcc}`;
+      if (data.user && data.user.monthly_income !== undefined) {
+        const savedIncome = Number(data.user.monthly_income);
+        document.getElementById('user-display-income').textContent = `💰 Thu nhập: ${savedIncome.toLocaleString('vi-VN')}đ/tháng`;
+      }
       closeProfileEditModal();
     } else {
       if (window.showToast) window.showToast(data.message || 'Lỗi cập nhật hồ sơ!', 'error');
@@ -667,13 +691,14 @@ async function saveProfileChanges() {
 }
 
 /* Đổi mật khẩu */
+const MIN_PWD_LEN = {{ (min_pwd_len or 6) | int }};
 async function savePasswordChange() {
   const oldPass = document.getElementById('sec-old-pass').value;
   const newPass = document.getElementById('sec-new-pass').value;
   const confirmPass = document.getElementById('sec-confirm-pass').value;
 
-  if (!newPass || newPass.length < 4) {
-    if (window.showToast) window.showToast('Mật khẩu mới phải từ 4 ký tự trở lên!', 'error');
+  if (!newPass || newPass.length < MIN_PWD_LEN) {
+    if (window.showToast) window.showToast(`Mật khẩu mới phải từ ${MIN_PWD_LEN} ký tự trở lên!`, 'error');
     return;
   }
   if (newPass !== confirmPass) {

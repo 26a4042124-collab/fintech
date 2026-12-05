@@ -27,7 +27,7 @@ try:
 except ImportError:
     pass
 
-from flask import Flask, render_template, request, redirect, url_for, session, jsonify, send_file, abort
+from flask import Flask, render_template, request, redirect, url_for, session, jsonify, send_file, abort, has_request_context
 try:
     import qrcode
 except ImportError:
@@ -146,7 +146,7 @@ def save_system_settings(settings):
                 item.data_type = data_type
                 item.description = descriptions.get(key)
                 item.updated_at = datetime.now().isoformat(timespec="seconds")
-                item.updated_by = session.get("user", {}).get("username")
+                item.updated_by = (session.get("user") or {}).get("username") if has_request_context() else "system"
             db.commit()
         except Exception:
             db.rollback()
@@ -410,6 +410,8 @@ def register_create():
             error = 'Email không hợp lệ!'
         elif verified_email and email.lower() != verified_email:
             error = 'Email đăng ký phải khớp với email đã xác thực OTP!'
+        elif phone and user_exists_by_phone(phone):
+            error = 'Số điện thoại này đã được đăng ký!'
         elif len(password) < min_pwd_len:
             error = f'Mật khẩu phải có ít nhất {min_pwd_len} ký tự!'
         elif password != confirm:
@@ -420,7 +422,7 @@ def register_create():
             session['reg_phone'] = phone
             session['reg_password'] = password
             return redirect(url_for('register_goals'))
-    return render_template('register_create.html', error=error, form_data=form_data, phone=form_data.get('phone', ''), min_pwd_len=min_pwd_len)
+    return render_template('register_create.html', error=error, form_data=form_data, email=verified_email, phone=form_data.get('phone', ''), min_pwd_len=min_pwd_len)
 
 
 @app.route('/register/goals', methods=['GET', 'POST'])
@@ -684,15 +686,9 @@ def dashboard():
     enriched_txns, health_data = get_financial_data()
     banks = get_available_banks(user_consents=user.get('consents', []))
     balance = health_data.get('income', 0) - health_data.get('total_expense', 0)
-    month_counts = {}
-    for t in enriched_txns:
-        ts = str(t.get('timestamp', ''))
-        if len(ts) >= 7:
-            ym = ts[:7]
-            month_counts[ym] = month_counts.get(ym, 0) + 1
-    if month_counts:
-        top_ym = max(month_counts.items(), key=lambda x: x[1])[0]
-        current_month_str = f"tháng {top_ym[5:7]}/{top_ym[:4]}"
+    latest_ym = health_data.get('latest_month')
+    if latest_ym and len(latest_ym) >= 7:
+        current_month_str = f"tháng {latest_ym[5:7]}/{latest_ym[:4]}"
     else:
         current_month_str = f"tháng {datetime.now().strftime('%m/%Y')}"
 
@@ -853,7 +849,7 @@ def admin_api_toggle_status(user_id):
 @admin_required
 def admin_api_change_role(user_id):
     admin = get_current_user()
-    data = request.get_json() or {}
+    data = request.get_json(silent=True) or {}
     new_role = data.get('role', 'user')
     
     success, message = set_user_role(user_id, new_role, admin_user=admin)
@@ -894,8 +890,10 @@ def admin_api_add_category():
         return jsonify({"success": False, "message": "Vui lòng nhập tên danh mục!"}), 400
     if cat_type not in ('EXPENSE', 'INCOME'):
         return jsonify({"success": False, "message": "Loại danh mục chỉ hỗ trợ EXPENSE hoặc INCOME!"}), 400
-    if bucket not in ('NEEDS', 'WANTS', 'SAVINGS', 'INCOME'):
-        return jsonify({"success": False, "message": "Rổ ngân sách không hợp lệ!"}), 400
+    if cat_type == 'INCOME':
+        bucket = 'INCOME'
+    elif bucket not in ('NEEDS', 'WANTS', 'SAVINGS'):
+        return jsonify({"success": False, "message": "Danh mục chi tiêu phải thuộc rổ NEEDS, WANTS hoặc SAVINGS!"}), 400
     if not re.fullmatch(r'#[0-9a-fA-F]{3,8}', color):
         color = '#6366f1'
     if not re.fullmatch(r'fa-[a-z0-9-]+', icon):
@@ -949,8 +947,10 @@ def admin_api_update_category(cat_id):
 
     if cat_type not in ('EXPENSE', 'INCOME'):
         return jsonify({"success": False, "message": "Loại danh mục không hợp lệ!"}), 400
-    if bucket not in ('NEEDS', 'WANTS', 'SAVINGS', 'INCOME'):
-        return jsonify({"success": False, "message": "Rổ ngân sách không hợp lệ!"}), 400
+    if cat_type == 'INCOME':
+        bucket = 'INCOME'
+    elif bucket not in ('NEEDS', 'WANTS', 'SAVINGS'):
+        return jsonify({"success": False, "message": "Danh mục chi tiêu phải thuộc rổ NEEDS, WANTS hoặc SAVINGS!"}), 400
     if not re.fullmatch(r'#[0-9a-fA-F]{3,8}', color):
         color = '#6366f1'
     if not re.fullmatch(r'fa-[a-z0-9-]+', icon):
@@ -1087,11 +1087,10 @@ def admin_api_export_audit_logs():
 # ==========================================================================
 
 @app.route('/api/user/budget-ratio', methods=['POST'])
+@login_required
 def api_update_budget_ratio():
-    if 'user' not in session:
-        return jsonify({"success": False, "message": "Chưa đăng nhập"}), 401
-
-    data = request.get_json() or {}
+    user = get_current_user()
+    data = request.get_json(silent=True) or {}
     try:
         needs = int(data.get('needs', 50))
         wants = int(data.get('wants', 30))
@@ -1105,7 +1104,7 @@ def api_update_budget_ratio():
     if needs < 0 or wants < 0 or savings < 0:
         return jsonify({"success": False, "message": "Tỷ lệ không được âm!"}), 400
 
-    user_id = session['user']['id']
+    user_id = user['id']
     new_ratio = {"needs": needs, "wants": wants, "savings": savings}
     updates = {"budget_ratio": new_ratio}
 
@@ -1145,9 +1144,8 @@ def api_update_budget_ratio():
     return jsonify({"success": False, "message": "Lỗi lưu dữ liệu!"}), 500
 
 @app.route('/api/user/budget-suggestion', methods=['GET'])
+@login_required
 def api_budget_suggestion():
-    if 'user' not in session:
-        return jsonify({"success": False, "message": "Chưa đăng nhập"}), 401
     raw_income = request.args.get('income')
     if raw_income not in (None, ''):
         income_val = _parse_vnd_amount(raw_income)
@@ -1623,6 +1621,8 @@ def add_transaction():
         category = request.form.get('category', 'Khác').strip()
         bank = request.form.get('bank', 'Tiền mặt').strip()
         wallet_id_req = request.form.get('wallet_id', '').strip()
+        to_bank = request.form.get('to_bank', '').strip()
+        to_wallet_id_req = request.form.get('to_wallet_id', '').strip()
         note = request.form.get('note', '').strip()
         txn_date = request.form.get('date', time.strftime('%Y-%m-%d')).strip()
         if not re.fullmatch(r'\d{4}-\d{2}-\d{2}', txn_date):
@@ -1632,12 +1632,9 @@ def add_transaction():
         if not amount or amount <= 0:
             form_error = 'Vui lòng nhập số tiền lớn hơn 0đ!'
         else:
-            valid_cats = [
-                c['name'] for c in load_categories()
-                if not c.get('is_hidden', False)
-            ]
+            valid_expense_cats = _get_ocr_expense_categories()
             mapped_cat = (
-                map_category_to_allowed(category, valid_cats)
+                map_category_to_allowed(category, valid_expense_cats)
                 if txn_type == 'OUTFLOW'
                 else (category or 'Thu nhập khác')
             )
@@ -1655,22 +1652,27 @@ def add_transaction():
                     Wallet.connection_status != "ARCHIVED",
                 ).all()
 
-                target_wallet = None
-                if wallet_id_req:
-                    target_wallet = next((w for w in user_wallets if w.id == wallet_id_req), None)
+                def _resolve_wallet(w_id, w_name):
+                    found = None
+                    if w_id:
+                        found = next((w for w in user_wallets if w.id == w_id), None)
+                    w_norm = remove_accents(w_name).lower()
+                    if found is None and w_norm:
+                        found = next(
+                            (w for w in user_wallets if remove_accents(w.wallet_name).lower() == w_norm),
+                            None,
+                        )
+                    if found is None and w_norm:
+                        found = next(
+                            (w for w in user_wallets
+                             if w_norm in remove_accents(w.wallet_name).lower()
+                             or (w.wallet_type == "CASH" and ("tien mat" in w_norm or "cash" in w_norm))),
+                            None,
+                        )
+                    return found
+
+                target_wallet = _resolve_wallet(wallet_id_req, bank)
                 bank_norm = remove_accents(bank).lower()
-                if target_wallet is None and bank_norm:
-                    target_wallet = next(
-                        (w for w in user_wallets if remove_accents(w.wallet_name).lower() == bank_norm),
-                        None,
-                    )
-                if target_wallet is None and bank_norm:
-                    target_wallet = next(
-                        (w for w in user_wallets
-                         if bank_norm in remove_accents(w.wallet_name).lower()
-                         or (w.wallet_type == "CASH" and ("tien mat" in bank_norm or "cash" in bank_norm))),
-                        None,
-                    )
                 if target_wallet is None and ("tien mat" in bank_norm or "cash" in bank_norm or not user_wallets):
                     target_wallet = Wallet(
                         id=f"wallet_cash_{uuid.uuid4().hex[:10]}",
@@ -1686,59 +1688,110 @@ def add_transaction():
                     )
                     db.add(target_wallet)
                     db.flush()
+                    user_wallets.append(target_wallet)
                 elif target_wallet is None:
                     target_wallet = user_wallets[0]
 
-                cat_row = db.query(Category).filter(Category.category_name == mapped_cat).first()
-                if not cat_row and txn_type == 'OUTFLOW':
-                    cat_row = db.query(Category).filter(Category.category_name == "Chi tiêu khác").first()
-                elif not cat_row and txn_type == 'INFLOW':
-                    inc_cats = db.query(Category).filter(Category.type == "INCOME", Category.is_hidden == 0).all()
-                    cat_norm = remove_accents(category).lower()
-                    for ic in inc_cats:
-                        ic_norm = remove_accents(ic.category_name).lower()
-                        if any(tok in ic_norm for tok in cat_norm.split() if len(tok) >= 3):
-                            cat_row = ic
-                            break
-                    if not cat_row and inc_cats:
-                        cat_row = inc_cats[0]
-
-                txn_row = Transaction(
-                    id=f"TXN_{int(time.time()*1000000)}_{secrets.token_hex(2)}",
-                    wallet_id=target_wallet.id,
-                    category_id=cat_row.id if cat_row else None,
-                    timestamp=timestamp,
-                    type=txn_type,
-                    amount=int(amount),
-                    description=desc,
-                    source="MANUAL",
-                    reference_code=ref_code,
-                )
-                db.add(txn_row)
-
-                # Cập nhật số dư ví thực tế
-                if txn_type == 'OUTFLOW':
-                    target_wallet.current_balance = max(0, int(target_wallet.current_balance or 0) - int(amount))
+                if is_transfer_tab and (to_wallet_id_req or to_bank):
+                    dest_wallet = _resolve_wallet(to_wallet_id_req, to_bank)
+                    if dest_wallet is None:
+                        form_error = 'Không tìm thấy ví đích để chuyển tiền!'
+                    elif dest_wallet.id == target_wallet.id:
+                        form_error = 'Ví nguồn và ví đích không được trùng nhau!'
+                    elif int(target_wallet.current_balance or 0) < int(amount):
+                        form_error = f"Số dư ví '{target_wallet.wallet_name}' không đủ để chuyển {int(amount):,}đ!"
+                    else:
+                        target_wallet.current_balance -= int(amount)
+                        dest_wallet.current_balance = int(dest_wallet.current_balance or 0) + int(amount)
+                        target_wallet.updated_at = now_iso
+                        dest_wallet.updated_at = now_iso
+                        transfer_id = uuid.uuid4().hex
+                        note_suffix = f" ({note})" if note else ""
+                        db.add_all([
+                            Transaction(
+                                id=f"TRANSFER_{transfer_id}_OUT",
+                                wallet_id=target_wallet.id,
+                                timestamp=timestamp,
+                                type="OUTFLOW",
+                                amount=int(amount),
+                                description=f"Chuyển nội bộ đến {dest_wallet.wallet_name}{note_suffix}",
+                                source="MANUAL",
+                                reference_code=f"TRF.{transfer_id[:12]}.OUT",
+                            ),
+                            Transaction(
+                                id=f"TRANSFER_{transfer_id}_IN",
+                                wallet_id=dest_wallet.id,
+                                timestamp=timestamp,
+                                type="INFLOW",
+                                amount=int(amount),
+                                description=f"Chuyển nội bộ từ {target_wallet.wallet_name}{note_suffix}",
+                                source="MANUAL",
+                                reference_code=f"TRF.{transfer_id[:12]}.IN",
+                            ),
+                            AuditLog(
+                                id=f"LOG_{uuid.uuid4().hex}",
+                                user_id=user['id'],
+                                actor_name=user['username'],
+                                action="Chuyển tiền nội bộ giữa ví",
+                                target=f"{target_wallet.wallet_name} → {dest_wallet.wallet_name}",
+                                result="Success",
+                                details=f"Chuyển {int(amount):,}đ từ màn hình Ghi chép",
+                                ip=request.remote_addr or "127.0.0.1",
+                                timestamp=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                            ),
+                        ])
                 else:
-                    target_wallet.current_balance = int(target_wallet.current_balance or 0) + int(amount)
-                target_wallet.updated_at = now_iso
+                    cat_row = db.query(Category).filter(Category.category_name == mapped_cat).first()
+                    if not cat_row and txn_type == 'OUTFLOW':
+                        cat_row = db.query(Category).filter(Category.category_name == "Chi tiêu khác").first()
+                    elif not cat_row and txn_type == 'INFLOW':
+                        inc_cats = db.query(Category).filter(Category.type == "INCOME", Category.is_hidden == 0).all()
+                        cat_norm = remove_accents(category).lower()
+                        for ic in inc_cats:
+                            ic_norm = remove_accents(ic.category_name).lower()
+                            if any(tok in ic_norm for tok in cat_norm.split() if len(tok) >= 3):
+                                cat_row = ic
+                                break
+                        if not cat_row and inc_cats:
+                            cat_row = inc_cats[0]
 
-                # Cộng tiền lẻ Heo đất làm tròn nếu user đang bật round_up
-                if txn_type == 'OUTFLOW' and not is_transfer_tab:
-                    db_user_row = db.get(User, user['id'])
-                    if db_user_row and db_user_row.round_up_enabled:
-                        step = int(db_user_row.round_up_step or 10000)
-                        if step not in (10000, 50000):
-                            step = 10000
-                        rem = int(amount) % step
-                        if rem > 0:
-                            db_user_row.round_up_accumulated = int(db_user_row.round_up_accumulated or 0) + (step - rem)
+                    txn_row = Transaction(
+                        id=f"TXN_{int(time.time()*1000000)}_{secrets.token_hex(2)}",
+                        wallet_id=target_wallet.id,
+                        category_id=cat_row.id if cat_row else None,
+                        timestamp=timestamp,
+                        type=txn_type,
+                        amount=int(amount),
+                        description=desc,
+                        source="MANUAL",
+                        reference_code=ref_code,
+                    )
+                    db.add(txn_row)
 
-            refreshed = get_user_by_id(user['id'])
-            if refreshed:
-                session['user'] = _compact_session_user(sanitize_user(refreshed))
-                session.modified = True
-            return redirect(url_for('transactions', added='1'))
+                    # Cập nhật số dư ví thực tế
+                    if txn_type == 'OUTFLOW':
+                        target_wallet.current_balance = max(0, int(target_wallet.current_balance or 0) - int(amount))
+                    else:
+                        target_wallet.current_balance = int(target_wallet.current_balance or 0) + int(amount)
+                    target_wallet.updated_at = now_iso
+
+                    # Cộng tiền lẻ Heo đất làm tròn nếu user đang bật round_up
+                    if txn_type == 'OUTFLOW' and not is_transfer_tab:
+                        db_user_row = db.get(User, user['id'])
+                        if db_user_row and db_user_row.round_up_enabled:
+                            step = int(db_user_row.round_up_step or 10000)
+                            if step not in (10000, 50000):
+                                step = 10000
+                            rem = int(amount) % step
+                            if rem > 0:
+                                db_user_row.round_up_accumulated = int(db_user_row.round_up_accumulated or 0) + (step - rem)
+
+            if not form_error:
+                refreshed = get_user_by_id(user['id'])
+                if refreshed:
+                    session['user'] = _compact_session_user(sanitize_user(refreshed))
+                    session.modified = True
+                return redirect(url_for('transactions', added='1'))
 
     today_str = time.strftime('%Y-%m-%d')
     expense_categories = [
@@ -2314,13 +2367,24 @@ def api_ocr_confirm_receipt():
             target_wallet.current_balance = new_balance
             target_wallet.updated_at = now_iso
 
+            # Cộng tiền lẻ Heo đất làm tròn nếu user đang bật round_up
+            db_user_row = db.get(User, user_id)
+            if db_user_row and db_user_row.round_up_enabled:
+                step = int(db_user_row.round_up_step or 10000)
+                if step not in (10000, 50000):
+                    step = 10000
+                rem = int(total_amount) % step
+                if rem > 0:
+                    db_user_row.round_up_accumulated = int(db_user_row.round_up_accumulated or 0) + (step - rem)
+
             wallet_display = target_wallet.wallet_name
             wallet_id_saved = target_wallet.id
 
-            # Ghi AuditLog nguyên tử trong cùng transaction
+            # Ghi AuditLog nguyên tử trong cùng transaction (đồng bộ format timestamp YYYY-MM-DD HH:MM:SS)
             db.add(AuditLog(
                 id=f"AUD_{uuid.uuid4().hex[:16]}",
-                timestamp=now_iso,
+                user_id=user_id,
+                timestamp=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                 actor_name=user.get('username', 'user'),
                 action="Lưu hóa đơn OCR",
                 target=f"{merchant} - {receipt_ref}",
@@ -2329,6 +2393,7 @@ def api_ocr_confirm_receipt():
                     f"{len(valid_items)} món, tổng {total_amount:,}đ từ ví {wallet_display} "
                     f"(số dư: {old_balance:,}đ → {new_balance:,}đ)"
                 ),
+                ip=request.remote_addr or "127.0.0.1",
             ))
 
     except Exception as e:
@@ -2783,9 +2848,10 @@ PIS_MAX_OTP_ATTEMPTS = 5
 
 PIS_PAYMENT_LOCK = Lock()
 @app.route('/api/pis/create', methods=['POST'])
+@login_required
 def api_pis_create():
 
-    # 1. Kiểm tra đăng nhập
+    # 1. Kiểm tra đăng nhập & trạng thái người dùng (đã xác thực bởi @login_required)
     if 'user' not in session:
         return jsonify({
             "success": False,
@@ -2989,9 +3055,10 @@ def api_pis_create():
         return jsonify(resp_payload)
 
 @app.route('/api/pis/confirm', methods=['POST'])
+@login_required
 def api_pis_confirm():
 
-    # 1. Kiểm tra đăng nhập
+    # 1. Kiểm tra đăng nhập & trạng thái người dùng (đã xác thực bởi @login_required)
     if 'user' not in session:
         return jsonify({
             "success": False,
@@ -3270,7 +3337,8 @@ def goals():
 def profile():
     user = get_current_user() or session['user']
     providers = get_available_banks(user_consents=user.get('consents', []))
-    return render_template('profile.html', user=user, providers=providers)
+    min_pwd_len = max(4, int(load_system_settings().get('min_password_length', 6) or 6))
+    return render_template('profile.html', user=user, providers=providers, min_pwd_len=min_pwd_len)
 
 @app.route('/api/profile/update', methods=['POST'])
 @login_required
@@ -3797,11 +3865,11 @@ def api_add_wallet():
     data = request.get_json(silent=True) or {}
     name = str(data.get('name') or '').strip()
     if not name:
-        return jsonify({"success": False, "error": "Tên ví là bắt buộc!"}), 400
+        return jsonify({"success": False, "error": "Tên ví là bắt buộc!", "message": "Tên ví là bắt buộc!"}), 400
 
     balance = _parse_vnd_amount(data.get('initialBalance', 0))
     if balance is None or balance < 0:
-        return jsonify({"success": False, "error": "Số dư không hợp lệ hoặc âm!"}), 400
+        return jsonify({"success": False, "error": "Số dư không hợp lệ hoặc âm!", "message": "Số dư không hợp lệ hoặc âm!"}), 400
 
     user = get_current_user()
     user_id = user['id']
@@ -3860,7 +3928,7 @@ def api_update_wallet(wallet_id):
             if 'name' in data:
                 new_name = str(data.get('name') or '').strip()
                 if not new_name:
-                    return jsonify({"success": False, "error": "Tên ví không được để trống!"}), 400
+                    return jsonify({"success": False, "error": "Tên ví không được để trống!", "message": "Tên ví không được để trống!"}), 400
                 w['name'] = new_name
             if 'type' in data:
                 w['type'] = data['type']
@@ -3871,13 +3939,13 @@ def api_update_wallet(wallet_id):
             if 'currentBalance' in data:
                 bal = _parse_vnd_amount(data['currentBalance'])
                 if bal is None or bal < 0:
-                    return jsonify({"success": False, "error": "Số dư ví không hợp lệ hoặc âm!"}), 400
+                    return jsonify({"success": False, "error": "Số dư ví không hợp lệ hoặc âm!", "message": "Số dư ví không hợp lệ hoặc âm!"}), 400
                 w['currentBalance'] = int(bal)
             w['updatedAt'] = time.strftime('%Y-%m-%dT%H:%M:%S')
             updated = w
         new_list.append(w)
     if not updated:
-        return jsonify({"success": False, "error": "Không tìm thấy ví!"}), 404
+        return jsonify({"success": False, "error": "Không tìm thấy ví!", "message": "Không tìm thấy ví!"}), 404
         
     updated_user = update_user_field(user_id, 'wallets', new_list)
     session['user'] = _compact_session_user(updated_user)
@@ -3894,7 +3962,7 @@ def api_delete_wallet(wallet_id):
     wallets_list = user.get('wallets', [])
     new_list = [w for w in wallets_list if w.get('id') != wallet_id]
     if len(new_list) == len(wallets_list):
-        return jsonify({"success": False, "error": "Không tìm thấy ví!"}), 404
+        return jsonify({"success": False, "error": "Không tìm thấy ví!", "message": "Không tìm thấy ví!"}), 404
         
     updated_user = update_user_field(user_id, 'wallets', new_list)
     session['user'] = _compact_session_user(updated_user)
@@ -3912,11 +3980,11 @@ def api_transfer_wallet():
     amount = _parse_vnd_amount(data.get('amount', 0), default=0)
 
     if not from_id or not to_id:
-        return jsonify({"success": False, "error": "Thiếu thông tin ví!"}), 400
+        return jsonify({"success": False, "error": "Thiếu thông tin ví!", "message": "Thiếu thông tin ví!"}), 400
     if from_id == to_id:
-        return jsonify({"success": False, "error": "Ví nguồn và ví đích không được giống nhau!"}), 400
+        return jsonify({"success": False, "error": "Ví nguồn và ví đích không được giống nhau!", "message": "Ví nguồn và ví đích không được giống nhau!"}), 400
     if not amount or amount <= 0:
-        return jsonify({"success": False, "error": "Số tiền phải lớn hơn 0!"}), 400
+        return jsonify({"success": False, "error": "Số tiền phải lớn hơn 0!", "message": "Số tiền phải lớn hơn 0!"}), 400
 
     user = get_current_user()
     user_id = user['id']
@@ -3931,11 +3999,12 @@ def api_transfer_wallet():
             Wallet.id == to_id, Wallet.user_id == user_id, Wallet.connection_status != "ARCHIVED"
         ).first()
         if not from_w:
-            return jsonify({"success": False, "error": "Không tìm thấy ví nguồn!"}), 404
+            return jsonify({"success": False, "error": "Không tìm thấy ví nguồn!", "message": "Không tìm thấy ví nguồn!"}), 404
         if not to_w:
-            return jsonify({"success": False, "error": "Không tìm thấy ví đích!"}), 404
+            return jsonify({"success": False, "error": "Không tìm thấy ví đích!", "message": "Không tìm thấy ví đích!"}), 404
         if from_w.current_balance < int(amount):
-            return jsonify({"success": False, "error": f"Số dư ví '{from_w.wallet_name}' không đủ!"}), 400
+            msg = f"Số dư ví '{from_w.wallet_name}' không đủ!"
+            return jsonify({"success": False, "error": msg, "message": msg}), 400
         from_w.current_balance -= int(amount)
         to_w.current_balance += int(amount)
         from_w.updated_at = now_iso

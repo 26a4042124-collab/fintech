@@ -401,8 +401,10 @@ def compute_financial_health(
     category_status_summary = {"safe": 0, "warning": 0, "danger": 0}
     
     for cat_name, limit_amt in category_budgets.items():
+        if not limit_amt or limit_amt <= 0:
+            continue
         spent = category_breakdown.get(cat_name, 0)
-        pct = round((spent / limit_amt) * 100, 1) if limit_amt > 0 else 0
+        pct = round((spent / limit_amt) * 100, 1)
         
         if pct >= 100:
             status = "danger"
@@ -577,5 +579,7 @@ def compute_financial_health(
         "savings_goals": processed_goals,
         "round_up": round_up_stats,
         "recommendations": recommendations,
-        "savings_gap": savings_gap
+        "savings_gap": savings_gap,
+        "scoped_transactions_count": len(scoped_txns),
+        "latest_month": latest_ym,
     }

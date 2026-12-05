@@ -75,7 +75,7 @@ class User(Base):
     savings_ratio = Column(Integer, nullable=False, default=20)
     onboarding_goals_json = Column(Text, nullable=False, default="[]")
     round_up_enabled = Column(Integer, nullable=False, default=0)
-    round_up_step = Column(Integer, nullable=False, default=1000)
+    round_up_step = Column(Integer, nullable=False, default=10000)
     round_up_accumulated = Column(Integer, nullable=False, default=0)
     round_up_goal_id = Column(
         String(64), ForeignKey("savings_goals.id", ondelete="SET NULL")
