@@ -30,6 +30,7 @@ from .ocr_scanner import (
     GEMINI_AVAILABLE,
     map_category_to_allowed,
     scan_receipt_gemini,
+    build_payment_method_info,
     _resolve_gemini_api_key,
 )
 
@@ -792,6 +793,161 @@ def _categorize(text_upper: str, categories: List[str]) -> str:
     return map_category_to_allowed('Khác', categories)
 
 
+def extract_payment_method(lines: List[str]) -> Dict[str, Any]:
+    """
+    Nhận diện phương thức thanh toán từ nội dung text OCR hóa đơn.
+    Phân biệt rõ:
+    - CASH (Tiền mặt) -> hợp lệ để ghi nhận chi tiêu OCR
+    - QR (VietQR / VietQRPay / QRPay / VNPay-QR...) -> không hợp lệ
+    - TRANSFER (Chuyển khoản / TRANSFER / Internet Banking...) -> không hợp lệ
+    - CARD (Visa / Mastercard / ATM / Quẹt thẻ / Apple Pay...) -> không hợp lệ
+    - E_WALLET (MoMo / ZaloPay / VNPay / ShopeePay...) -> không hợp lệ
+    - OTHER_NON_CASH / UNKNOWN -> không hợp lệ
+
+    Bỏ qua các dòng gây dương tính giả:
+    - QR xuất hóa đơn điện tử / tải app thành viên / khảo sát
+    - Mã thu ngân kiểu "Thu ngân: CASH2" / "Cashier"
+    - Số thẻ bàn ("Bàn: Thẻ 3 - Thẻ"), mã máy ("POS01"), thẻ thành viên
+    """
+    if not lines:
+        return build_payment_method_info('UNKNOWN')
+
+    ignore_qr_hints = (
+        'XUAT HOA DON', 'HOA DON DIEN TU', 'XUATHOADON', 'CUNG CAP THONG TIN',
+        'TAI APP', 'APP THANH VIEN', 'CHIA SE Y KIEN', 'KHAO SAT', 'DANH GIA',
+        'FEEDBACK', 'SURVEY', 'E-INVOICE', 'EINVOICE', 'VAT INVOICE', 'HOA DON GTGT',
+        'PASS WIFI', 'PASSWORD WIFI', 'WIFI:',
+    )
+    cashier_or_table_hints = (
+        'THU NGAN', 'CASHIER', 'NHAN VIEN', 'NV:', 'KHACH HANG', 'MEMBER',
+        'PAGER', 'SHOPID', 'BAN:', 'TABLE', 'THE THANH VIEN', 'THE TICH DIEM',
+        'THE RUNG',
+    )
+
+    qr_keywords = (
+        'VIETQRPAY', 'VIETQR', 'QRPAY', 'QR PAY', 'VNPAY-QR', 'VNPAY QR',
+        'MOMO QR', 'ZALOPAY QR', 'BANK QR', 'PAY QR', 'TT QR',
+        'THANH TOAN QR', 'THANH TOAN QUA QR', 'THANH TOAN (QR)',
+        'MA QR THANH TOAN', 'QR CODE THANH TOAN', 'QUOC TE QR',
+    )
+    ewallet_keywords = (
+        'MOMO', 'ZALOPAY', 'ZALO PAY', 'VNPAY', 'VN PAY', 'SHOPEEPAY', 'SHOPEE PAY',
+        'AIRPAY', 'GRABPAY', 'GRAB PAY', 'MOCA', 'SMARTPAY', 'VIETTEL MONEY',
+        'VIETTELPAY', 'VNPT PAY', 'PAYOO', 'FOXPAY', 'TRUEMONEY', '9PAY',
+        'VI DIEN TU', 'E-WALLET', 'EWALLET',
+    )
+    transfer_keywords = (
+        'TRANSFER', 'CHUYEN KHOAN', 'BANK TRANSFER', 'INTERNET BANKING',
+        'MOBILE BANKING', 'EBANKING', 'IBFT', 'NAPAS 247', 'TT CHUYEN KHOAN',
+        'THANH TOAN (CK)', 'THANH TOAN CK', 'HTTT: CK', 'TT CK',
+    )
+    card_keywords = (
+        'VISA', 'MASTERCARD', 'MASTER CARD', 'JCB', 'AMEX', 'AMERICAN EXPRESS',
+        'NAPAS', 'QUET THE', 'THE ATM', 'THE TIN DUNG', 'THE GHI NO',
+        'THE NGAN HANG', 'THE QUOC TE', 'THE NOI DIA', 'CREDIT CARD', 'DEBIT CARD',
+        'CARD PAYMENT', 'TT THE', 'THANH TOAN THE', 'THANH TOAN (CARD)',
+        'THANH TOAN (THE)', 'APPLE PAY', 'GOOGLE PAY', 'SAMSUNG PAY',
+        'CONTACTLESS', 'MPOS', 'PAYWAVE', 'PAYPASS',
+    )
+    other_non_cash_keywords = (
+        'TRA SAU', 'PAYLATER', 'POSTPAID', 'DOI DIEM', 'DIEM THUONG', 'LOYALTY POINT',
+    )
+    strong_cash_keywords = (
+        'TIEN MAT', 'TT TIEN MAT', 'THANH TOAN TIEN MAT', 'THANH TOAN (TIEN MAT)',
+        'THANH TOAN (CASH)', 'BY CASH', 'PAID CASH', 'CASH TENDERED',
+        'CHANGE BACK', 'CHANGE DUE', 'TIEN THOI', 'TIEN TRA LAI',
+    )
+
+    non_cash_matches: List[Tuple[int, int, str, str]] = []  # (priority, line_idx, method, raw_line)
+    strong_cash_matches: List[Tuple[int, str]] = []
+    support_cash_matches: List[Tuple[int, str]] = []
+
+    for idx, line in enumerate(lines):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        norm = _strip_accents(stripped)
+
+        # Bỏ qua dòng metadata thu ngân / bàn / wifi / thẻ thành viên
+        if any(h in norm for h in cashier_or_table_hints):
+            continue
+
+        is_einvoice_or_app_qr = any(h in norm for h in ignore_qr_hints)
+        amounts_on_line = _extract_amounts_from_line(stripped, allow_negative=False)
+
+        # 1. QR Payment (loại trừ dòng QR xuất hóa đơn điện tử / tải app)
+        if not is_einvoice_or_app_qr:
+            if any(kw in norm for kw in qr_keywords):
+                non_cash_matches.append((1, idx, 'QR', stripped))
+                continue
+            if re.search(r'\bQR\b', norm) and (
+                amounts_on_line
+                or any(k in norm for k in ('THANH TOAN', 'HTTT', 'PHUONG THUC', 'HINH THUC', 'PAY', '+'))
+            ):
+                non_cash_matches.append((1, idx, 'QR', stripped))
+                continue
+
+        # 2. Ví điện tử (E-Wallet)
+        if any(kw in norm for kw in ewallet_keywords):
+            non_cash_matches.append((2, idx, 'E_WALLET', stripped))
+            continue
+
+        # 3. Chuyển khoản (Transfer)
+        if any(kw in norm for kw in transfer_keywords) or (
+            re.search(r'\bCK\b', norm)
+            and (amounts_on_line or any(k in norm for k in ('THANH TOAN', 'HTTT', 'PHUONG THUC', 'HINH THUC', '+')))
+        ):
+            non_cash_matches.append((3, idx, 'TRANSFER', stripped))
+            continue
+
+        # 4. Thẻ ngân hàng / POS / Contactless (tránh POS01, số thẻ bàn)
+        if any(kw in norm for kw in card_keywords):
+            non_cash_matches.append((4, idx, 'CARD', stripped))
+            continue
+        if (
+            re.search(r'\b(ATM|CARD|CREDIT|DEBIT)\b', norm)
+            and not re.search(r'\bPOS\d+\b', norm)
+            and (amounts_on_line or any(k in norm for k in ('THANH TOAN', 'HTTT', 'PHUONG THUC', 'HINH THUC', 'PAY', '+')))
+        ):
+            non_cash_matches.append((4, idx, 'CARD', stripped))
+            continue
+
+        # 5. Phương thức không dùng tiền mặt khác
+        if any(kw in norm for kw in other_non_cash_keywords):
+            non_cash_matches.append((5, idx, 'OTHER_NON_CASH', stripped))
+            continue
+
+        # 6. Tiền mặt (Strong CASH)
+        if any(kw in norm for kw in strong_cash_keywords) or (
+            re.search(r'\bCASH\b(?!\d)', norm) and 'CASHBACK' not in norm and 'CASHIER' not in norm
+        ):
+            strong_cash_matches.append((idx, stripped))
+            continue
+
+        # 7. Dấu hiệu phụ của Tiền mặt (chỉ tính nếu có số tiền > 0 và KHÔNG có phương thức phi tiền mặt)
+        if any(kw in norm for kw in ('TIEN KHACH DUA', 'KHACH DUA', 'TIEN THUA')):
+            # Hỗ trợ cả số có dấu cách ngăn ngàn (vd "48 000")
+            has_pos_amount = bool(amounts_on_line) or bool(re.search(r'\b\d{1,3}\s\d{3}\b', stripped))
+            if has_pos_amount:
+                support_cash_matches.append((idx, stripped))
+
+    # Ưu tiên an toàn: nếu phát hiện bất kỳ phương thức phi tiền mặt nào -> TỪ CHỐI (không cho lọt qua làm Tiền mặt)
+    if non_cash_matches:
+        non_cash_matches.sort(key=lambda x: (x[0], -x[1]))
+        _, _, method_code, evidence_line = non_cash_matches[0]
+        return build_payment_method_info(method_code, evidence_line)
+
+    if strong_cash_matches:
+        _, evidence_line = strong_cash_matches[-1]
+        return build_payment_method_info('CASH', evidence_line)
+
+    if support_cash_matches:
+        _, evidence_line = support_cash_matches[0]
+        return build_payment_method_info('CASH', evidence_line)
+
+    return build_payment_method_info('UNKNOWN')
+
+
 def parse_receipt_text(text: str, categories: Optional[List[str]] = None, word_data: Optional[List[Dict]] = None) -> Dict[str, Any]:
     """
     Parse text OCR thành dữ liệu hóa đơn có cấu trúc.
@@ -808,6 +964,7 @@ def parse_receipt_text(text: str, categories: Optional[List[str]] = None, word_d
     category = _categorize(text_upper, categories)
     timestamp, date_conf = extract_transaction_date(text)
     items = extract_items(lines, total_amount, category)
+    payment_info = extract_payment_method(lines)
 
     # Nếu chưa tìm được total_amount nhưng bóc được items, lấy tổng items
     items_sum = sum(item['amount'] for item in items)
@@ -850,6 +1007,7 @@ def parse_receipt_text(text: str, categories: Optional[List[str]] = None, word_d
         'source': 'tesseract_ocr',
         'warnings': warnings,
         'raw_text': text[:500],
+        **payment_info,
     }
 
 

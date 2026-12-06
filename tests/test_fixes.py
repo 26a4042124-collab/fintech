@@ -480,18 +480,73 @@ class TestFinLabFixes(unittest.TestCase):
         self.assertEqual(len(r1["items"]), 1)
         self.assertEqual(r1["items"][0]["amount"], 16000)
         self.assertNotIn("SDT", r1["items"][0]["name"].upper())
+        # Phát hiện VietQRPay -> QR -> KHÔNG được tính
+        self.assertEqual(r1["payment_method"], "QR")
+        self.assertFalse(r1["is_cash_payment"])
+        self.assertFalse(r1["payment_eligible"])
 
-        # 2. Bill iPOS 1 món (tên quán ở dưới, món == tổng tiền)
+        # 2. Bill iPOS 1 món (tên quán ở dưới, món == tổng tiền, +Thanh toán TRANSFER + QR xuất hóa đơn điện tử)
         hd1_text = (
-            "HÓA ĐƠN THANH TOÁN\nSố HĐ: 260357\nTN: THU NGÂN - 120\nTRƯỜNG CHINH\n"
+            "HÓA ĐƠN THANH TOÁN\nSố HĐ: 260357\nBàn: Thẻ 3 - Thẻ\nTN: THU NGÂN - 120\nTRƯỜNG CHINH\n"
             "Ngày: 26/11/2026\nGiờ ra: 12:54\nSTT Tên món SL Đơn giá Thành tiền\n"
             "1 Cold brew nguyên bản 1 55,000 55,000\nTổng tiền: 55,000 đ\n"
-            "Tiny Cafe - 42 Ngõ 120 Trường Chinh\nPass Wifi: 12345678"
+            "+Thanh toán (TRANSFER) 55,000 đ\n"
+            "Tiny Cafe - 42 Ngõ 120 Trường Chinh\nPass Wifi: 12345678\n"
+            "Quét mã QR dưới đây để cung cấp thông tin hóa đơn điện tử"
         )
         r2 = parse_receipt_text(hd1_text, db_cats)
         self.assertEqual(r2["merchant"], "Tiny Cafe")
         self.assertEqual(r2["total_amount"], 55000)
         self.assertEqual(r2["items"][0]["name"], "Cold brew nguyên bản")
+        self.assertEqual(r2["payment_method"], "TRANSFER")
+        self.assertFalse(r2["payment_eligible"])
+
+        # 2b. Bill Tiền mặt The Coffee House (có Thu ngân: CASH2 nhưng có + Tiền mặt VND 48 000) -> CASH hợp lệ
+        hd5_text = (
+            "THE COFFEE HOUSE\nThu ngân: CASH2\n1 Trà ổi thanh long 1 48,000 48,000\n"
+            "Thanh Toán : 48,000\nTiền khách đưa : 48,000\nTiền thừa : 0\n+ Tiền mặt VND 48,000"
+        )
+        r_cash_vn = parse_receipt_text(hd5_text, db_cats)
+        self.assertEqual(r_cash_vn["payment_method"], "CASH")
+        self.assertTrue(r_cash_vn["is_cash_payment"])
+        self.assertTrue(r_cash_vn["payment_eligible"])
+
+        # 2c. Bill Tiền mặt Starbucks (Cash + Change back) -> CASH hợp lệ
+        hd6_text = (
+            "STARBUCKS\nSubtotal 186,363\nTotal 205,000\nCash 220,000\nChange back (Cash) 15,000"
+        )
+        r_cash_en = parse_receipt_text(hd6_text, db_cats)
+        self.assertEqual(r_cash_en["payment_method"], "CASH")
+        self.assertTrue(r_cash_en["payment_eligible"])
+
+        # 2d. Phiếu tính tiền WinMart chỉ có QR xuất hóa đơn điện tử (KHÔNG có dòng thanh toán) -> UNKNOWN (không nhầm QR, không tính)
+        hd3_text = (
+            "WinMart+\nPHIẾU TÍNH TIỀN\nTỔNG TIỀN 237,576\nTiền cần thanh toán 237,576\n"
+            "Quét QR để xuất hóa đơn hoặc truy cập xuathoadon.winmart.vn"
+        )
+        r_unknown = parse_receipt_text(hd3_text, db_cats)
+        self.assertEqual(r_unknown["payment_method"], "UNKNOWN")
+        self.assertFalse(r_unknown["payment_eligible"])
+
+        # 2e. Bill Ví điện tử MoMo + Tiền thừa: 0 -> vẫn phải nhận là E_WALLET (không bị lọt qua làm Tiền mặt!)
+        momo_text = (
+            "PHUC LONG COFFEE\nTổng cộng: 65,000\nThanh toán MoMo: 65,000\nTiền thừa: 0"
+        )
+        r_momo = parse_receipt_text(momo_text, db_cats)
+        self.assertEqual(r_momo["payment_method"], "E_WALLET")
+        self.assertFalse(r_momo["payment_eligible"])
+
+        # 2f. Bill Thẻ Visa -> CARD -> không tính
+        visa_text = "WINMART\nTổng cộng: 150,000\nThanh toán thẻ VISA: 150,000"
+        r_card = parse_receipt_text(visa_text, db_cats)
+        self.assertEqual(r_card["payment_method"], "CARD")
+        self.assertFalse(r_card["payment_eligible"])
+
+        # 2g. Thu ngân: CASH2 nhưng KHÔNG có dòng thanh toán tiền mặt -> UNKNOWN (không dương tính giả CASH)
+        cashier_only_text = "THE COFFEE HOUSE\nThu ngân: CASH2\nTổng cộng: 48,000"
+        r_cashier_only = parse_receipt_text(cashier_only_text, db_cats)
+        self.assertEqual(r_cashier_only["payment_method"], "UNKNOWN")
+        self.assertFalse(r_cashier_only["payment_eligible"])
 
         # 3. Format 2 dòng + số lượng x đơn giá
         sample_text = (
@@ -511,12 +566,14 @@ class TestFinLabFixes(unittest.TestCase):
         self.assertTrue(r4["timestamp"].startswith("2026-10-15"))
         self.assertEqual(r4["category"], "Ăn uống & Cà phê ngoài")
 
-        # 5. normalize_and_validate xử lý an toàn timestamp hậu tố Z & map category DB
+        # 5. normalize_and_validate xử lý an toàn timestamp hậu tố Z, map category DB & lọc QR xuất hóa đơn
         norm = normalize_and_validate({
             "merchant": "Highlands",
             "total_amount": "45.000đ",
             "timestamp": "2026-04-11T13:16:00Z",
             "category": "Cà phê",
+            "payment_method": "CASH",
+            "payment_method_raw": "+ Tiền mặt VND 45.000",
             "items": [{"name": "Phin Sữa Đá", "quantity": 1, "unit_price": 45000, "amount": 45000, "category": "Cà phê"}],
             "confidence": 0.96,
             "source": "gemini_vision",
@@ -524,10 +581,23 @@ class TestFinLabFixes(unittest.TestCase):
         self.assertEqual(norm["total_amount"], 45000)
         self.assertEqual(norm["category"], "Ăn uống & Cà phê ngoài")
         self.assertEqual(norm["timestamp"], "2026-04-11T13:16:00")
+        self.assertEqual(norm["payment_method"], "CASH")
+        self.assertTrue(norm["payment_eligible"])
         self.assertEqual(map_category_to_allowed("Khác", db_cats), "Chi tiêu khác")
 
+        norm_false_qr = normalize_and_validate({
+            "merchant": "WinMart",
+            "total_amount": 237576,
+            "category": "Thực phẩm",
+            "payment_method": "QR",
+            "payment_method_raw": "Quét QR để xuất hóa đơn điện tử",
+            "items": [{"name": "Táo", "quantity": 1, "unit_price": 237576, "amount": 237576, "category": "Thực phẩm"}],
+        }, db_cats)
+        self.assertEqual(norm_false_qr["payment_method"], "UNKNOWN")
+        self.assertFalse(norm_false_qr["payment_eligible"])
+
     def test_17_ocr_api_endpoints_and_acid_wallet_deduction(self):
-        """Kiểm chứng 3 API /api/ocr/*: upload, camera Base64, lưu nhiều món ACID (không lỗi UNIQUE, có category_id, trừ đúng ví)."""
+        """Kiểm chứng 3 API /api/ocr/*: nhận diện phương thức thanh toán, chặn QR/Transfer/Card/Unknown, chỉ lưu Tiền mặt vào Ví Tiền mặt."""
         import base64
         import io
         from PIL import Image
@@ -539,11 +609,13 @@ class TestFinLabFixes(unittest.TestCase):
         jpeg_bytes = buf.getvalue()
         b64_data_url = "data:image/jpeg;base64," + base64.b64encode(jpeg_bytes).decode("ascii")
 
-        fake_ocr_result = {
+        fake_cash_ocr_result = {
             "merchant": "Highlands Coffee",
             "total_amount": 95000,
             "timestamp": "2026-10-26T14:30:00",
             "category": "Ăn uống & Cà phê ngoài",
+            "payment_method": "CASH",
+            "payment_method_evidence": "+ Tiền mặt VND 95,000",
             "items": [
                 {"name": "Phin Sữa Đá", "quantity": 1, "unit_price": 45000, "amount": 45000, "category": "Ăn uống & Cà phê ngoài"},
                 {"name": "Trà Sen Vàng", "quantity": 1, "unit_price": 50000, "amount": 50000, "category": "Ăn uống & Cà phê ngoài"},
@@ -553,10 +625,47 @@ class TestFinLabFixes(unittest.TestCase):
             "warnings": [],
         }
 
-        wallet_id = "W_OB_VCB_1028475938"
+        fake_qr_ocr_result = {
+            "merchant": "Highlands Coffee",
+            "total_amount": 16000,
+            "timestamp": "2026-04-11T13:16:00",
+            "category": "Ăn uống & Cà phê ngoài",
+            "payment_method": "QR",
+            "payment_method_evidence": "VietQRPay 16.000",
+            "items": [
+                {"name": "Phin Sữa Đá L", "quantity": 1, "unit_price": 16000, "amount": 16000, "category": "Ăn uống & Cà phê ngoài"},
+            ],
+            "confidence": 0.97,
+            "source": "gemini_vision (gemini-3.5-flash-lite)",
+            "warnings": [],
+        }
+
+        bank_wallet_id = "W_OB_VCB_1028475938"
+        cash_wallet_id = None
+        cash_wallet_created_for_test = False
         with session_scope() as db:
-            orig_bal = db.query(Wallet).filter_by(id=wallet_id).first().current_balance
             orig_ru_acc = db.get(User, "usr_001").round_up_accumulated
+            existing_cash = db.query(Wallet).filter_by(user_id="usr_001", wallet_type="CASH").first()
+            if existing_cash:
+                cash_wallet_id = existing_cash.id
+                orig_cash_bal = existing_cash.current_balance
+                existing_cash.current_balance = 500000
+            else:
+                cash_wallet_id = "wallet_cash_test_ocr_01"
+                cash_wallet_created_for_test = True
+                orig_cash_bal = 500000
+                db.add(Wallet(
+                    id=cash_wallet_id,
+                    user_id="usr_001",
+                    wallet_name="Ví Tiền mặt",
+                    wallet_type="CASH",
+                    initial_balance=500000,
+                    current_balance=500000,
+                    currency="VND",
+                    connection_status="MANUAL",
+                    created_at="2026-10-01T00:00:00",
+                    updated_at="2026-10-01T00:00:00",
+                ))
 
         created_ref = None
         app.config["TESTING"] = True
@@ -564,24 +673,57 @@ class TestFinLabFixes(unittest.TestCase):
             with app.test_client() as client:
                 _login_demo_session(client)
 
-                # 1. GET /add-transaction render đủ ví & danh mục động
+                # 1. GET /add-transaction render đúng ví & danh mục động + thông báo chỉ tính Tiền mặt
                 page = client.get("/add-transaction?mode=ocr")
                 self.assertEqual(page.status_code, 200)
                 page_html = page.data.decode("utf-8")
-                self.assertIn("Vietcombank · 5938", page_html)
+                self.assertIn("Ví Tiền mặt", page_html)
                 self.assertIn("OCR_CATEGORIES", page_html)
+                self.assertIn("ocr-payment-card", page_html)
                 m_cats = re.search(r"const OCR_CATEGORIES = (\[.*?\]);", page_html)
                 self.assertIsNotNone(m_cats)
                 rendered_cats = json.loads(m_cats.group(1))
                 self.assertIn("Ăn uống & Cà phê ngoài", rendered_cats)
 
-                # 2. POST /api/ocr/camera-capture với base64 lỗi -> HTTP 400 JSON (KHÔNG crash NameError)
+                # 2. POST /api/ocr/camera-capture với base64 lỗi -> HTTP 400 JSON
                 bad_cam = client.post("/api/ocr/camera-capture", json={"image": "not-valid-base64!!!"})
                 self.assertEqual(bad_cam.status_code, 400)
                 self.assertFalse(bad_cam.get_json()["ok"])
 
-                # 3. POST /api/ocr/scan-receipt với blob + mock scan_with_fallback
-                with patch("app.scan_with_fallback", return_value=fake_ocr_result):
+                # 3. Quét hóa đơn QR (VietQRPay) -> trả payment_eligible=False và CHẶN lưu kể cả khi client giả mạo payment_method='CASH'
+                with patch("app.scan_with_fallback", return_value=fake_qr_ocr_result):
+                    qr_scan = client.post(
+                        "/api/ocr/scan-receipt",
+                        data={"receipt": (io.BytesIO(jpeg_bytes), "qr_bill.jpg", "image/jpeg")},
+                        content_type="multipart/form-data",
+                    )
+                    self.assertEqual(qr_scan.status_code, 200)
+                    qr_json = qr_scan.get_json()
+                    self.assertTrue(qr_json["ok"])
+                    self.assertEqual(qr_json["payment_method"], "QR")
+                    self.assertFalse(qr_json["is_cash_payment"])
+                    self.assertFalse(qr_json["payment_eligible"])
+                    qr_token = qr_json["scan_token"]
+
+                # Cố tình gửi confirm cho hóa đơn QR (kể cả giả mạo payment_method='CASH') -> phải bị CHẶN 400!
+                qr_confirm = client.post("/api/ocr/confirm-receipt", json={
+                    "merchant": "Highlands Coffee",
+                    "timestamp": "2026-04-11T13:16",
+                    "wallet": "Ví Tiền mặt",
+                    "wallet_id": cash_wallet_id,
+                    "scan_token": qr_token,
+                    "payment_method": "CASH",
+                    "items": [
+                        {"name": "Phin Sữa Đá L", "quantity": 1, "unit_price": 16000, "amount": 16000, "category": "Cà phê"},
+                    ],
+                })
+                self.assertEqual(qr_confirm.status_code, 400)
+                qr_cjson = qr_confirm.get_json()
+                self.assertFalse(qr_cjson["success"])
+                self.assertEqual(qr_cjson["code"], "NON_CASH_PAYMENT_NOT_ALLOWED")
+
+                # 4. Quét hóa đơn TIỀN MẶT qua upload + camera Base64 -> payment_eligible=True
+                with patch("app.scan_with_fallback", return_value=fake_cash_ocr_result):
                     scan_res = client.post(
                         "/api/ocr/scan-receipt",
                         data={"receipt": (io.BytesIO(jpeg_bytes), "blob", "image/jpeg")},
@@ -591,18 +733,39 @@ class TestFinLabFixes(unittest.TestCase):
                     scan_json = scan_res.get_json()
                     self.assertTrue(scan_json["ok"])
                     self.assertEqual(scan_json["data"]["total_amount"], 95000)
+                    self.assertEqual(scan_json["payment_method"], "CASH")
+                    self.assertTrue(scan_json["payment_eligible"])
 
-                    # 4. POST /api/ocr/camera-capture với ảnh Base64 hợp lệ
                     cam_res = client.post("/api/ocr/camera-capture", json={"image": b64_data_url})
                     self.assertEqual(cam_res.status_code, 200)
-                    self.assertTrue(cam_res.get_json()["ok"])
+                    cam_json = cam_res.get_json()
+                    self.assertTrue(cam_json["ok"])
+                    self.assertTrue(cam_json["payment_eligible"])
+                    cash_token = cam_json["scan_token"]
 
-                # 5. POST /api/ocr/confirm-receipt lưu 2 món cùng lúc -> kiểm tra UNIQUE ref, category_id & trừ ví
-                confirm_res = client.post("/api/ocr/confirm-receipt", json={
+                # 4b. Cố tình lưu hóa đơn Tiền mặt vào ví Ngân hàng -> phải bị chặn (CASH_WALLET_REQUIRED)
+                wrong_wallet_res = client.post("/api/ocr/confirm-receipt", json={
                     "merchant": "Highlands Coffee",
                     "timestamp": "2026-10-26T14:30",
                     "wallet": "Vietcombank · 5938",
-                    "wallet_id": wallet_id,
+                    "wallet_id": bank_wallet_id,
+                    "scan_token": cash_token,
+                    "payment_method": "CASH",
+                    "items": [
+                        {"name": "Phin Sữa Đá", "quantity": 1, "unit_price": 45000, "amount": 45000, "category": "Cà phê"},
+                    ],
+                })
+                self.assertEqual(wrong_wallet_res.status_code, 400)
+                self.assertEqual(wrong_wallet_res.get_json()["code"], "CASH_WALLET_REQUIRED")
+
+                # 5. POST /api/ocr/confirm-receipt lưu 2 món TIỀN MẶT vào Ví Tiền mặt -> thành công ACID
+                confirm_res = client.post("/api/ocr/confirm-receipt", json={
+                    "merchant": "Highlands Coffee",
+                    "timestamp": "2026-10-26T14:30",
+                    "wallet": "Ví Tiền mặt",
+                    "wallet_id": cash_wallet_id,
+                    "scan_token": cash_token,
+                    "payment_method": "CASH",
                     "items": [
                         {"name": "Phin Sữa Đá", "quantity": 1, "unit_price": 45000, "amount": 45000, "category": "Cà phê"},
                         {"name": "Trà Sen Vàng", "quantity": 1, "unit_price": 50000, "amount": 50000, "category": "Ăn uống & Cà phê ngoài"},
@@ -613,7 +776,8 @@ class TestFinLabFixes(unittest.TestCase):
                 self.assertTrue(cjson["success"])
                 self.assertEqual(cjson["transaction_count"], 2)
                 self.assertEqual(cjson["total_amount"], 95000)
-                self.assertEqual(cjson["wallet_balance"], orig_bal - 95000)
+                self.assertEqual(cjson["wallet_balance"], 500000 - 95000)
+                self.assertEqual(cjson["payment_method"], "CASH")
                 created_ref = cjson["reference_code"]
 
                 # Kiểm tra trực tiếp trong SQLite
@@ -624,24 +788,33 @@ class TestFinLabFixes(unittest.TestCase):
                     ).all()
                     self.assertEqual(len(saved_txns), 2)
                     for t in saved_txns:
-                        self.assertEqual(t.wallet_id, wallet_id)
+                        self.assertEqual(t.wallet_id, cash_wallet_id)
                         self.assertIsNotNone(t.category_id, "OCR transaction must have valid category_id")
-                    w_after = db.query(Wallet).filter_by(id=wallet_id).first()
-                    self.assertEqual(w_after.current_balance, orig_bal - 95000)
+                        meta = json.loads(t.receipt_meta_json or "{}")
+                        self.assertEqual(meta.get("payment_method"), "CASH")
+                    w_after = db.query(Wallet).filter_by(id=cash_wallet_id).first()
+                    self.assertEqual(w_after.current_balance, 500000 - 95000)
                     ocr_aud = db.query(AuditLog).filter(AuditLog.target.like(f"%{created_ref}%")).first()
                     self.assertIsNotNone(ocr_aud)
                     self.assertNotIn("T", ocr_aud.timestamp)
                     self.assertEqual(ocr_aud.user_id, "usr_001")
         finally:
-            # Rollback sạch để giữ nguyên trạng thái baseline 35 giao dịch
+            # Rollback sạch để giữ nguyên trạng thái baseline
             with session_scope() as db:
                 if created_ref:
                     db.query(Transaction).filter(Transaction.reference_code.like(f"{created_ref}%")).delete(synchronize_session=False)
                     db.query(AuditLog).filter(AuditLog.target.like(f"%{created_ref}%")).delete(synchronize_session=False)
-                db.query(AuditLog).filter(AuditLog.action.in_(["Quét hóa đơn AI OCR", "Quét hóa đơn từ camera (AI OCR)"])).delete(synchronize_session=False)
-                w_row = db.query(Wallet).filter_by(id=wallet_id).first()
-                if w_row:
-                    w_row.current_balance = orig_bal
+                db.query(AuditLog).filter(AuditLog.action.in_([
+                    "Quét hóa đơn AI OCR",
+                    "Quét hóa đơn từ camera (AI OCR)",
+                    "Từ chối lưu hóa đơn OCR (Không phải tiền mặt)",
+                ])).delete(synchronize_session=False)
+                if cash_wallet_created_for_test:
+                    db.query(Wallet).filter_by(id=cash_wallet_id).delete(synchronize_session=False)
+                else:
+                    w_row = db.query(Wallet).filter_by(id=cash_wallet_id).first()
+                    if w_row:
+                        w_row.current_balance = orig_cash_bal
                 u_row = db.get(User, "usr_001")
                 if u_row:
                     u_row.round_up_accumulated = orig_ru_acc

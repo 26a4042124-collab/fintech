@@ -135,12 +135,12 @@ def _rule_based_response(user_message, health_data):
                     lines.append(f"  ↳ {it_name}: **{it_amt:,.0f}đ** (*{it_cat}*)")
                 if len(items) > 5:
                     lines.append(f"  ↳ ... và {len(items) - 5} món khác.")
-            lines.append("\n💡 Bạn có thể quét thêm hóa đơn tiền mặt tại nút **Quét hóa đơn AI OCR** trên Trang chủ hoặc trang Ghi chép để số liệu dòng tiền luôn đầy đủ 100%!")
+            lines.append("\n💡 Lưu ý: FinLab OCR chỉ tính các hóa đơn thanh toán bằng **Tiền mặt** (hóa đơn QR, chuyển khoản, thẻ, ví điện tử sẽ được tự động loại trừ để tránh trùng lặp với Open Banking).")
             return "\n".join(lines)
         return (
-            "🧾 **Bạn chưa có hóa đơn AI OCR nào gần đây.**\n\n"
-            "• Hãy bấm **Quét hóa đơn AI OCR** trên Trang chủ hoặc vào mục **Ghi chép** để chụp/tải ảnh hóa đơn tiền mặt (WinMart, Highlands Coffee, điện nước...).\n"
-            "• Sau khi quét hoặc lưu hóa đơn, tôi sẽ tự động phân tích chi tiết từng món và mức ảnh hưởng đến ngân sách của bạn!"
+            "🧾 **Bạn chưa có hóa đơn tiền mặt AI OCR nào gần đây.**\n\n"
+            "• Hãy bấm **Quét hóa đơn AI OCR** trên Trang chủ hoặc vào mục **Ghi chép** để chụp/tải ảnh hóa đơn thanh toán bằng **Tiền mặt**.\n"
+            "• Hệ thống sẽ tự nhận diện phương thức thanh toán — chỉ hóa đơn Tiền mặt mới được tính, còn QR / Chuyển khoản / Thẻ / Ví điện tử sẽ không ghi nhận để tránh trùng lặp!"
         )
 
     # 0e. Câu hỏi về Điểm tín dụng dòng tiền / Vay / Trả góp / DTI / CIC (TECH-12)

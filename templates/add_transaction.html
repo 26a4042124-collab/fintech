@@ -31,7 +31,7 @@
           <span class="ocr-icon"><i class="fa-solid fa-camera-retro"></i></span>
           <div>
             <div style="font-size:14px;font-weight:800;color:var(--text-primary);">Quét hóa đơn tự động</div>
-            <div style="font-size:10.5px;color:var(--text-muted);margin-top:2px;">Chụp hoặc tải ảnh hóa đơn, AI sẽ tự động nhập liệu</div>
+            <div style="font-size:10.5px;color:var(--text-muted);margin-top:2px;">Chỉ tính hóa đơn Tiền mặt — AI tự động kiểm tra phương thức thanh toán</div>
           </div>
         </div>
         <button type="button" class="btn-toggle-ocr" onclick="toggleOcrSection()" id="btn-toggle-ocr">
@@ -56,6 +56,10 @@
           
           <div class="ocr-upload-hint">
             Kéo thả ảnh hoặc nhấn để chọn / chụp
+            <div class="ocr-cash-policy-note">
+              <i class="fa-solid fa-money-bill-wave"></i>
+              Chỉ tính hóa đơn <strong>Tiền mặt</strong>. Hóa đơn <strong>QR / Chuyển khoản / Thẻ / Ví điện tử</strong> sẽ không được tính để tránh trùng lặp.
+            </div>
           </div>
         </div>
 
@@ -63,6 +67,9 @@
         <div class="ocr-result-area" id="ocr-result-area" style="display:none;">
           <!-- Source Banner -->
           <div class="ocr-source-banner" id="ocr-source-banner"></div>
+
+          <!-- Payment Method Verification Card -->
+          <div class="ocr-payment-card" id="ocr-payment-card" style="display:none;"></div>
 
           <!-- Thumbnail & Actions -->
           <div style="display:flex;gap:12px;align-items:flex-start;margin-bottom:12px;">
@@ -95,22 +102,21 @@
               <input type="datetime-local" id="ocr-edit-timestamp" class="form-input-sm">
             </div>
             <div class="form-group-inline">
-              <label class="form-label-sm"><i class="fa-solid fa-wallet"></i> Ví thanh toán</label>
+              <label class="form-label-sm"><i class="fa-solid fa-wallet"></i> Ví tiền mặt</label>
               <select id="ocr-edit-wallet" class="form-input-sm">
                 {% set has_cash = namespace(found=false) %}
                 {% if wallets %}
                   {% for w in wallets %}
-                    {% if w.type == 'CASH' or 'tiền mặt' in (w.name|default('')|lower) %}
+                    {% if w.type == 'CASH' %}
                       {% set has_cash.found = true %}
+                      <option value="{{ w.name }}" data-wallet-id="{{ w.id }}" data-wallet-type="CASH" selected>
+                        💵 {{ w.name }} ({{ "{:,.0f}".format(w.currentBalance|default(0)) }}đ)
+                      </option>
                     {% endif %}
-                    <option value="{{ w.name }}" data-wallet-id="{{ w.id }}">
-                      {% if w.type == 'CASH' %}💵{% elif w.type == 'E_WALLET' %}📱{% else %}🏦{% endif %}
-                      {{ w.name }} ({{ "{:,.0f}".format(w.currentBalance|default(0)) }}đ)
-                    </option>
                   {% endfor %}
                 {% endif %}
                 {% if not has_cash.found %}
-                  <option value="Ví Tiền mặt" data-wallet-id="" selected>💵 Ví Tiền mặt (tự tạo nếu chưa có)</option>
+                  <option value="Ví Tiền mặt" data-wallet-id="" data-wallet-type="CASH" selected>💵 Ví Tiền mặt (tự tạo nếu chưa có)</option>
                 {% endif %}
               </select>
             </div>
@@ -1107,6 +1113,94 @@
 .ocr-warning-box li {
   margin: 4px 0;
 }
+
+.ocr-cash-policy-note {
+  margin-top: 8px;
+  padding: 7px 10px;
+  border-radius: 10px;
+  background: rgba(16, 185, 129, 0.08);
+  border: 1px solid rgba(16, 185, 129, 0.25);
+  color: #065F46;
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.ocr-payment-card {
+  border-radius: 12px;
+  padding: 11px 13px;
+  margin-bottom: 12px;
+  font-size: 11.5px;
+  line-height: 1.45;
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+}
+
+.ocr-payment-card.cash-valid {
+  background: rgba(16, 185, 129, 0.11);
+  border: 1.5px solid rgba(16, 185, 129, 0.45);
+  color: #065F46;
+}
+
+.ocr-payment-card.non-cash-blocked {
+  background: rgba(239, 68, 68, 0.1);
+  border: 1.5px solid rgba(239, 68, 68, 0.45);
+  color: #991B1B;
+}
+
+.ocr-payment-card.unknown-blocked {
+  background: rgba(245, 158, 11, 0.12);
+  border: 1.5px solid rgba(245, 158, 11, 0.5);
+  color: #92400E;
+}
+
+.ocr-payment-card-icon {
+  width: 30px;
+  height: 30px;
+  border-radius: 9px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 14px;
+  flex-shrink: 0;
+}
+
+.ocr-payment-card.cash-valid .ocr-payment-card-icon {
+  background: rgba(16, 185, 129, 0.2);
+  color: #047857;
+}
+
+.ocr-payment-card.non-cash-blocked .ocr-payment-card-icon {
+  background: rgba(239, 68, 68, 0.18);
+  color: #DC2626;
+}
+
+.ocr-payment-card.unknown-blocked .ocr-payment-card-icon {
+  background: rgba(245, 158, 11, 0.22);
+  color: #B45309;
+}
+
+.ocr-payment-evidence {
+  margin-top: 4px;
+  font-size: 10.5px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  padding: 3px 7px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.65);
+  display: inline-block;
+}
+
+.ocr-result-locked .ocr-edit-fields,
+.ocr-result-locked .ocr-items-table-wrap,
+.ocr-result-locked .ocr-total-bar {
+  opacity: 0.62;
+  pointer-events: none;
+}
+
+.btn-ocr-confirm.blocked {
+  background: linear-gradient(135deg, #94A3B8, #64748B);
+  color: #FFFFFF;
+}
 </style>
 {% endblock %}
 
@@ -1312,6 +1406,7 @@ function applyDemoPrompt(promptText, amountNum, typeOverride) {
 // =========================================================================
 let ocrData = null;
 let ocrImagePreview = null;
+let ocrScanToken = '';
 const OCR_CATEGORIES = {{ (ocr_categories if ocr_categories else ['Ăn uống & Cà phê ngoài', 'Thực phẩm & Đi chợ', 'Đi lại & Xăng xe', 'Mua sắm cá nhân', 'Nhà ở & Hóa đơn tiện ích', 'Giải trí & Phim ảnh', 'Y tế & Giáo dục', 'Dịch vụ số định kỳ (Subscription)', 'Chi tiêu khác']) | tojson }};
 
 function toggleOcrSection() {
@@ -1412,6 +1507,7 @@ function handleOcrApiResponse(data, previewDataUrl) {
   }
   if (data && data.ok && data.data) {
     ocrData = data.data;
+    ocrScanToken = data.scan_token || '';
     renderOcrResult(data);
   } else {
     alert('Lỗi: ' + ((data && data.error) || 'Không thể quét hóa đơn'));
@@ -1509,9 +1605,80 @@ function renderOcrResult(response) {
   }
   
   document.getElementById('ocr-merchant-name').textContent = data.merchant || 'Không rõ';
+  renderOcrPaymentStatus(data, response);
   renderOcrItems(data.items || []);
   updateOcrTotal();
   validateOcrForm();
+}
+
+function renderOcrPaymentStatus(data, response) {
+  const card = document.getElementById('ocr-payment-card');
+  const resultArea = document.getElementById('ocr-result-area');
+  const confirmBtn = document.getElementById('btn-ocr-confirm');
+  if (!card) return;
+
+  const method = String((data && data.payment_method) || (response && response.payment_method) || 'UNKNOWN').toUpperCase();
+  const label = (data && data.payment_method_label) || (response && response.payment_method_label) || 'Không xác định';
+  const evidence = (data && data.payment_method_evidence) || (response && response.payment_method_evidence) || '';
+  const eligible = Boolean(
+    data && typeof data.payment_eligible === 'boolean'
+      ? data.payment_eligible
+      : (response && response.payment_eligible)
+  );
+  const reason = (data && data.payment_rejection_reason) || (response && response.payment_rejection_reason) || '';
+
+  card.style.display = 'flex';
+  const evidenceHtml = evidence
+    ? `<div class="ocr-payment-evidence">Trích từ hóa đơn: "${escapeHtml(String(evidence))}"</div>`
+    : '';
+
+  if (eligible && method === 'CASH') {
+    card.className = 'ocr-payment-card cash-valid';
+    card.innerHTML = `
+      <div class="ocr-payment-card-icon"><i class="fa-solid fa-money-bill-wave"></i></div>
+      <div style="flex:1;">
+        <div style="font-weight:800;font-size:12.5px;">✅ Phương thức thanh toán: ${escapeHtml(String(label))} — Hợp lệ</div>
+        <div style="margin-top:2px;">Hóa đơn thanh toán bằng <strong>Tiền mặt</strong>, đủ điều kiện ghi nhận vào <strong>Ví Tiền mặt</strong>.</div>
+        ${evidenceHtml}
+      </div>
+    `;
+    if (resultArea) resultArea.classList.remove('ocr-result-locked');
+    if (confirmBtn) {
+      confirmBtn.classList.remove('blocked');
+      confirmBtn.innerHTML = '<i class="fa-solid fa-check"></i> Xác nhận & Lưu (Tiền mặt)';
+    }
+  } else if (method === 'UNKNOWN') {
+    card.className = 'ocr-payment-card unknown-blocked';
+    card.innerHTML = `
+      <div class="ocr-payment-card-icon"><i class="fa-solid fa-triangle-exclamation"></i></div>
+      <div style="flex:1;">
+        <div style="font-weight:800;font-size:12.5px;">⚠️ Không xác định được phương thức thanh toán — Không được tính</div>
+        <div style="margin-top:2px;">${escapeHtml(reason || 'Hóa đơn không ghi rõ thanh toán bằng Tiền mặt. Chỉ hóa đơn xác định rõ Tiền mặt mới được ghi nhận qua OCR.')}</div>
+      </div>
+    `;
+    if (resultArea) resultArea.classList.add('ocr-result-locked');
+    if (confirmBtn) {
+      confirmBtn.classList.add('blocked');
+      confirmBtn.disabled = true;
+      confirmBtn.innerHTML = '<i class="fa-solid fa-ban"></i> Không thể lưu (Chưa rõ thanh toán)';
+    }
+  } else {
+    card.className = 'ocr-payment-card non-cash-blocked';
+    card.innerHTML = `
+      <div class="ocr-payment-card-icon"><i class="fa-solid fa-ban"></i></div>
+      <div style="flex:1;">
+        <div style="font-weight:800;font-size:12.5px;">🚫 Không được tính — Phát hiện: ${escapeHtml(String(label))}</div>
+        <div style="margin-top:2px;">${escapeHtml(reason || 'FinLab chỉ tính hóa đơn thanh toán bằng Tiền mặt qua OCR để tránh trùng lặp với giao dịch QR/ngân hàng/ví điện tử.')}</div>
+        ${evidenceHtml}
+      </div>
+    `;
+    if (resultArea) resultArea.classList.add('ocr-result-locked');
+    if (confirmBtn) {
+      confirmBtn.classList.add('blocked');
+      confirmBtn.disabled = true;
+      confirmBtn.innerHTML = '<i class="fa-solid fa-ban"></i> Không thể lưu (Không phải tiền mặt)';
+    }
+  }
 }
 
 function recalcOcrRowAmount(inputEl) {
@@ -1638,10 +1805,11 @@ function validateOcrForm() {
       hasValidItem = true;
     }
   });
-  
+
+  const isCashEligible = Boolean(ocrData && ocrData.payment_eligible === true && ocrData.payment_method === 'CASH');
   const confirmBtn = document.getElementById('btn-ocr-confirm');
   if (confirmBtn) {
-    confirmBtn.disabled = !hasValidItem;
+    confirmBtn.disabled = !(hasValidItem && isCashEligible);
   }
 }
 
@@ -1652,10 +1820,24 @@ function chooseAnotherImage() {
 function resetOcrScanner() {
   ocrData = null;
   ocrImagePreview = null;
+  ocrScanToken = '';
   const fileIn = document.getElementById('ocr-file-input');
   const camIn = document.getElementById('ocr-camera-input');
   if (fileIn) fileIn.value = '';
   if (camIn) camIn.value = '';
+  const payCard = document.getElementById('ocr-payment-card');
+  if (payCard) {
+    payCard.style.display = 'none';
+    payCard.innerHTML = '';
+  }
+  const resultArea = document.getElementById('ocr-result-area');
+  if (resultArea) resultArea.classList.remove('ocr-result-locked');
+  const confirmBtn = document.getElementById('btn-ocr-confirm');
+  if (confirmBtn) {
+    confirmBtn.classList.remove('blocked');
+    confirmBtn.disabled = true;
+    confirmBtn.innerHTML = '<i class="fa-solid fa-check"></i> Xác nhận & Lưu';
+  }
   document.getElementById('ocr-upload-area').style.display = 'block';
   document.getElementById('ocr-loading').style.display = 'none';
   document.getElementById('ocr-result-area').style.display = 'none';
@@ -1669,6 +1851,10 @@ function cancelOcrReceipt() {
 
 function confirmOcrReceipt() {
   const confirmBtn = document.getElementById('btn-ocr-confirm');
+  if (!ocrData || !ocrData.payment_eligible || ocrData.payment_method !== 'CASH') {
+    alert((ocrData && ocrData.payment_rejection_reason) || 'Chỉ hóa đơn thanh toán bằng Tiền mặt mới được phép lưu!');
+    return;
+  }
   if (confirmBtn.disabled) return;
   
   confirmBtn.disabled = true;
@@ -1712,7 +1898,7 @@ function confirmOcrReceipt() {
   if (items.length === 0) {
     alert('Phải có ít nhất 1 món hợp lệ!');
     confirmBtn.disabled = false;
-    confirmBtn.innerHTML = '<i class="fa-solid fa-check"></i> Xác nhận & Lưu';
+    confirmBtn.innerHTML = '<i class="fa-solid fa-check"></i> Xác nhận & Lưu (Tiền mặt)';
     return;
   }
   
@@ -1724,6 +1910,9 @@ function confirmOcrReceipt() {
       timestamp: timestamp,
       wallet: wallet,
       wallet_id: walletId,
+      scan_token: ocrScanToken,
+      payment_method: ocrData.payment_method,
+      payment_method_evidence: ocrData.payment_method_evidence || '',
       items: items
     })
   })
@@ -1735,14 +1924,14 @@ function confirmOcrReceipt() {
     } else {
       alert('Lỗi: ' + (data.message || 'Không thể lưu hóa đơn'));
       confirmBtn.disabled = false;
-      confirmBtn.innerHTML = '<i class="fa-solid fa-check"></i> Xác nhận & Lưu';
+      confirmBtn.innerHTML = '<i class="fa-solid fa-check"></i> Xác nhận & Lưu (Tiền mặt)';
     }
   })
   .catch(err => {
     console.error('Confirm error:', err);
     alert(err.message || 'Đã xảy ra lỗi khi lưu hóa đơn!');
     confirmBtn.disabled = false;
-    confirmBtn.innerHTML = '<i class="fa-solid fa-check"></i> Xác nhận & Lưu';
+    confirmBtn.innerHTML = '<i class="fa-solid fa-check"></i> Xác nhận & Lưu (Tiền mặt)';
   });
 }
 

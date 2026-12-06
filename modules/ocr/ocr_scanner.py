@@ -65,6 +65,238 @@ DEFAULT_CATEGORIES = [
     'Giáo dục', 'Khác'
 ]
 
+# Mã phương thức thanh toán chuẩn hóa
+VALID_PAYMENT_METHODS = (
+    'CASH',
+    'QR',
+    'TRANSFER',
+    'CARD',
+    'E_WALLET',
+    'OTHER_NON_CASH',
+    'UNKNOWN',
+)
+
+PAYMENT_METHOD_LABELS = {
+    'CASH': 'Tiền mặt',
+    'QR': 'Thanh toán QR',
+    'TRANSFER': 'Chuyển khoản ngân hàng',
+    'CARD': 'Thẻ ngân hàng / POS',
+    'E_WALLET': 'Ví điện tử',
+    'OTHER_NON_CASH': 'Không dùng tiền mặt',
+    'UNKNOWN': 'Không xác định',
+}
+
+_NON_PAYMENT_QR_HINTS = (
+    'XUAT HOA DON', 'HOA DON DIEN TU', 'XUATHOADON', 'CUNG CAP THONG TIN',
+    'TAI APP', 'APP THANH VIEN', 'CHIA SE Y KIEN', 'KHAO SAT', 'DANH GIA',
+    'FEEDBACK', 'SURVEY', 'E-INVOICE', 'EINVOICE', 'VAT INVOICE', 'HOA DON GTGT',
+)
+
+_NON_PAYMENT_CASHIER_HINTS = (
+    'THU NGAN', 'CASHIER', 'NHAN VIEN', 'NV:', 'STAFF',
+)
+
+_NON_PAYMENT_CARD_HINTS = (
+    'BAN:', 'TABLE', 'THE RUNG', 'THE THANH VIEN', 'THE TICH DIEM',
+    'MEMBER CARD', 'LOYALTY CARD', 'PAGER', 'SHOPID',
+)
+
+
+def _detect_payment_brand_detail(evidence_norm: str, method: str) -> str:
+    """Trích tên cụ thể (vd: VietQRPay, MoMo, Visa, TRANSFER) để hiển thị rõ cho người dùng."""
+    if not evidence_norm:
+        return ""
+    if method == 'QR':
+        for kw, label in (
+            ('VIETQRPAY', 'VietQRPay'),
+            ('VIETQR', 'VietQR'),
+            ('VNPAY-QR', 'VNPay-QR'),
+            ('VNPAY QR', 'VNPay-QR'),
+            ('QRPAY', 'QRPay'),
+            ('MOMO QR', 'MoMo QR'),
+            ('ZALOPAY QR', 'ZaloPay QR'),
+            ('BANK QR', 'Bank QR'),
+        ):
+            if kw in evidence_norm:
+                return label
+    elif method == 'E_WALLET':
+        for kw, label in (
+            ('MOMO', 'MoMo'),
+            ('ZALOPAY', 'ZaloPay'),
+            ('ZALO PAY', 'ZaloPay'),
+            ('VNPAY', 'VNPay'),
+            ('SHOPEEPAY', 'ShopeePay'),
+            ('GRABPAY', 'GrabPay'),
+            ('VIETTEL MONEY', 'Viettel Money'),
+            ('VIETTELPAY', 'ViettelPay'),
+            ('VNPT PAY', 'VNPT Pay'),
+            ('PAYOO', 'Payoo'),
+            ('MOCA', 'Moca'),
+            ('SMARTPAY', 'SmartPay'),
+            ('AIRPAY', 'AirPay'),
+        ):
+            if kw in evidence_norm:
+                return label
+    elif method == 'CARD':
+        for kw, label in (
+            ('APPLE PAY', 'Apple Pay'),
+            ('GOOGLE PAY', 'Google Pay'),
+            ('SAMSUNG PAY', 'Samsung Pay'),
+            ('MASTERCARD', 'Mastercard'),
+            ('MASTER CARD', 'Mastercard'),
+            ('VISA', 'Visa'),
+            ('JCB', 'JCB'),
+            ('AMEX', 'AMEX'),
+            ('NAPAS', 'Napas'),
+            ('ATM', 'ATM'),
+            ('MPOS', 'mPOS'),
+            ('CREDIT', 'Thẻ tín dụng'),
+            ('DEBIT', 'Thẻ ghi nợ'),
+        ):
+            if kw in evidence_norm:
+                return label
+    elif method == 'TRANSFER':
+        for kw, label in (
+            ('TRANSFER', 'TRANSFER'),
+            ('CHUYEN KHOAN', 'Chuyển khoản'),
+            ('INTERNET BANKING', 'Internet Banking'),
+            ('MOBILE BANKING', 'Mobile Banking'),
+            ('NAPAS 247', 'Napas 247'),
+            ('IBFT', 'IBFT'),
+        ):
+            if kw in evidence_norm:
+                return label
+    return ""
+
+
+def build_payment_method_info(
+    raw_method: Optional[str],
+    evidence: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Chuẩn hóa phương thức thanh toán và đánh giá điều kiện ghi nhận OCR (chỉ tính Tiền mặt).
+    Chống nhận nhầm QR xuất hóa đơn điện tử, mã thu ngân CASH2 hay số thẻ bàn.
+    """
+    raw_norm = _strip_accents(raw_method or '').upper().strip()
+    ev_clean = str(evidence or '').strip()[:120]
+    ev_norm = _strip_accents(ev_clean).upper()
+
+    code = 'UNKNOWN'
+    if raw_norm in VALID_PAYMENT_METHODS:
+        code = raw_norm
+    elif raw_norm:
+        if any(k in raw_norm for k in ('VIETQR', 'QRPAY', 'QR PAY', 'VNPAY-QR', 'VNPAY QR', 'QR')):
+            code = 'QR'
+        elif any(k in raw_norm for k in (
+            'MOMO', 'ZALOPAY', 'ZALO PAY', 'VNPAY', 'SHOPEEPAY', 'GRABPAY',
+            'VIETTEL MONEY', 'VIETTELPAY', 'PAYOO', 'MOCA', 'SMARTPAY', 'VI DIEN TU', 'E_WALLET', 'EWALLET', 'E-WALLET'
+        )):
+            code = 'E_WALLET'
+        elif any(k in raw_norm for k in ('TRANSFER', 'CHUYEN KHOAN', 'BANKING', 'IBFT', 'CK')):
+            code = 'TRANSFER'
+        elif any(k in raw_norm for k in (
+            'CARD', 'THE ', 'QUET THE', 'VISA', 'MASTER', 'JCB', 'AMEX', 'ATM',
+            'CREDIT', 'DEBIT', 'NAPAS', 'POS', 'APPLE PAY', 'GOOGLE PAY', 'SAMSUNG PAY', 'CONTACTLESS'
+        )):
+            code = 'CARD'
+        elif any(k in raw_norm for k in ('TIEN MAT', 'CASH', 'TIEN THOI', 'TIEN THUA', 'CHANGE')):
+            code = 'CASH'
+        elif any(k in raw_norm for k in ('NON_CASH', 'NON-CASH', 'VOUCHER', 'TRA SAU', 'PAYLATER', 'KHONG DUNG TIEN MAT')):
+            code = 'OTHER_NON_CASH'
+
+    # Kiểm tra lại bằng chứng gốc để lọc dương tính giả
+    if code == 'QR' and ev_norm:
+        has_einvoice_hint = any(h in ev_norm for h in _NON_PAYMENT_QR_HINTS)
+        has_pay_qr = any(k in ev_norm for k in ('VIETQR', 'QRPAY', 'QR PAY', 'VNPAY', 'THANH TOAN QR', 'TT QR', 'PAY QR', 'BANK QR'))
+        if has_einvoice_hint and not has_pay_qr:
+            code = 'UNKNOWN'
+            ev_clean = ''
+            ev_norm = ''
+
+    if code == 'CASH' and ev_norm:
+        has_cashier_hint = any(h in ev_norm for h in _NON_PAYMENT_CASHIER_HINTS)
+        has_real_cash = any(k in ev_norm for k in ('TIEN MAT', 'KHACH DUA', 'TIEN THUA', 'TIEN THOI', 'CHANGE')) or bool(
+            re.search(r'\bCASH\b(?!\d)', ev_norm)
+        )
+        if has_cashier_hint and not has_real_cash:
+            code = 'UNKNOWN'
+            ev_clean = ''
+            ev_norm = ''
+
+    if code == 'CARD' and ev_norm:
+        has_non_pay_card = any(h in ev_norm for h in _NON_PAYMENT_CARD_HINTS) or bool(re.search(r'\bPOS\d+\b', ev_norm))
+        has_real_card = any(k in ev_norm for k in (
+            'VISA', 'MASTER', 'JCB', 'AMEX', 'ATM', 'QUET THE', 'THE TIN DUNG',
+            'THE GHI NO', 'THE NGAN HANG', 'CREDIT', 'DEBIT', 'NAPAS',
+            'APPLE PAY', 'GOOGLE PAY', 'SAMSUNG PAY', 'MPOS', 'CONTACTLESS'
+        ))
+        if has_non_pay_card and not has_real_card:
+            code = 'UNKNOWN'
+            ev_clean = ''
+            ev_norm = ''
+
+    # Nếu raw_method chưa rõ nhưng evidence lại có từ khóa thanh toán rõ ràng, suy luận bổ sung
+    if code == 'UNKNOWN' and ev_norm:
+        if any(k in ev_norm for k in ('VIETQR', 'QRPAY', 'QR PAY', 'VNPAY-QR', 'VNPAY QR')):
+            code = 'QR'
+        elif any(k in ev_norm for k in ('MOMO', 'ZALOPAY', 'VNPAY', 'SHOPEEPAY', 'GRABPAY', 'VI DIEN TU', 'VIETTEL MONEY')):
+            code = 'E_WALLET'
+        elif any(k in ev_norm for k in ('TRANSFER', 'CHUYEN KHOAN', 'BANK TRANSFER', 'INTERNET BANKING', 'MOBILE BANKING')):
+            code = 'TRANSFER'
+        elif any(k in ev_norm for k in ('VISA', 'MASTERCARD', 'MASTER CARD', 'JCB', 'QUET THE', 'THE ATM', 'THE TIN DUNG', 'THE GHI NO', 'APPLE PAY', 'GOOGLE PAY', 'SAMSUNG PAY', 'MPOS')):
+            code = 'CARD'
+        elif any(k in ev_norm for k in ('TIEN MAT', 'CHANGE BACK', 'TIEN THOI', 'TIEN TRA LAI')) or (
+            bool(re.search(r'\bCASH\b(?!\d)', ev_norm)) and not any(h in ev_norm for h in _NON_PAYMENT_CASHIER_HINTS)
+        ):
+            code = 'CASH'
+
+    base_label = PAYMENT_METHOD_LABELS.get(code, 'Không xác định')
+    detail = _detect_payment_brand_detail(ev_norm, code)
+    display_label = f"{base_label} ({detail})" if detail and detail.upper() not in _strip_accents(base_label).upper() else base_label
+
+    is_cash = (code == 'CASH')
+    rejection_reason = None
+    if not is_cash:
+        if code == 'QR':
+            rejection_reason = (
+                f"Hóa đơn thanh toán qua {display_label}. "
+                "FinLab chỉ tính hóa đơn thanh toán bằng Tiền mặt qua OCR để tránh trùng lặp với giao dịch ngân hàng/Open Banking."
+            )
+        elif code == 'TRANSFER':
+            rejection_reason = (
+                f"Hóa đơn thanh toán bằng {display_label}. "
+                "FinLab chỉ tính hóa đơn thanh toán bằng Tiền mặt qua OCR để tránh trùng lặp với sao kê ngân hàng/Open Banking."
+            )
+        elif code == 'CARD':
+            rejection_reason = (
+                f"Hóa đơn thanh toán bằng {display_label}. "
+                "FinLab chỉ tính hóa đơn thanh toán bằng Tiền mặt qua OCR để tránh trùng lặp với giao dịch thẻ/ngân hàng."
+            )
+        elif code == 'E_WALLET':
+            rejection_reason = (
+                f"Hóa đơn thanh toán qua {display_label}. "
+                "FinLab chỉ tính hóa đơn thanh toán bằng Tiền mặt qua OCR để tránh trùng lặp với giao dịch ví điện tử."
+            )
+        elif code == 'OTHER_NON_CASH':
+            rejection_reason = (
+                f"Hóa đơn không thanh toán bằng Tiền mặt ({display_label}). "
+                "FinLab chỉ ghi nhận hóa đơn Tiền mặt qua OCR."
+            )
+        else:
+            rejection_reason = (
+                "Không xác định được phương thức thanh toán trên hóa đơn. "
+                "FinLab chỉ tự động tính các hóa đơn thể hiện rõ thanh toán bằng Tiền mặt."
+            )
+
+    return {
+        'payment_method': code,
+        'payment_method_label': display_label,
+        'payment_method_evidence': ev_clean or None,
+        'is_cash_payment': is_cash,
+        'payment_eligible': is_cash,
+        'payment_rejection_reason': rejection_reason,
+    }
+
 
 class ReceiptProcessingError(Exception):
     """Lỗi xử lý ảnh hóa đơn"""
@@ -220,6 +452,8 @@ Phân tích ảnh hóa đơn đính kèm và trả về DUY NHẤT một JSON h�
   "total_amount": 0,
   "timestamp": "YYYY-MM-DDTHH:MM:SS hoặc null",
   "category": "Chọn CHÍNH XÁC 1 giá trị trong danh sách: {', '.join(categories)}",
+  "payment_method": "CHỌN CHÍNH XÁC 1 trong: CASH, QR, TRANSFER, CARD, E_WALLET, OTHER_NON_CASH, UNKNOWN",
+  "payment_method_raw": "Trích NGUYÊN VĂN dòng phương thức thanh toán trên hóa đơn (ví dụ: '+ Tiền mặt VND 48 000', 'Cash 220,000', 'VietQRPay 16.000', '+Thanh toán (TRANSFER) 55,000 đ') hoặc null nếu hóa đơn không ghi",
   "items": [
     {{"name": "Tên món hàng/dịch vụ", "quantity": 1, "unit_price": 0, "amount": 0, "category": "Chọn trong danh sách trên"}}
   ],
@@ -234,10 +468,18 @@ QUY TẮC BẮT BUỘC:
    - Đặt amount của món hàng là số tiền thực trả sau giảm giá (16000) và ghi chú "(đã áp dụng giảm giá)" vào tên món, SAO CHO tổng các items bằng đúng total_amount.
    - KHÔNG tạo item có số tiền âm và KHÔNG đưa SĐT, Pass Wifi, Số HĐ, Mã Check, Tiền thừa làm món hàng.
 4. Tên cửa hàng (merchant): chú ý một số hóa đơn iPOS Việt Nam in tên quán ở phần dưới sau tổng tiền (ví dụ "Tiny Cafe - 42 Ngõ 120 Trường Chinh" -> merchant là "Tiny Cafe").
-5. Ngày giờ theo ISO 8601 (YYYY-MM-DDTHH:MM:SS). Hóa đơn Việt Nam thường ghi DD/MM/YYYY hoặc DD-MM-YYYY. Nếu chỉ có ngày thì dùng 12:00:00.
+5. Ngày giờ theo ISO 8601 (YYYY-MM-DDTHH:MM:SS). Hóa đơn Việt Nam thường ghi DD/MM/YYYY hoặc DD-MM-YYYY (riêng Starbucks có thể ghi MM/DD/YYYY). Nếu chỉ có ngày thì dùng 12:00:00.
 6. category của hóa đơn và từng item PHẢI chọn CHÍNH XÁC một trong: {', '.join(categories)}.
-7. Nếu không đọc được trường nào thì để null, KHÔNG bịa dữ liệu.
-8. Trả về JSON thuần, không bọc markdown fence, không thêm lời giải thích."""
+7. PHƯƠNG THỨC THANH TOÁN (CỰC KỲ QUAN TRỌNG — đọc kỹ khu vực ngay dưới Tổng tiền / Thanh toán):
+   - "CASH": CHỈ chọn khi hóa đơn thể hiện rõ trả bằng tiền mặt (ví dụ: "Tiền mặt", "+ Tiền mặt VND", "Cash", "Change back (Cash)", "Tiền khách đưa" kèm tiền trả lại bằng tiền mặt). KHÔNG nhầm tên/mã thu ngân như "Thu ngân: CASH2" hay "Cashier" thành thanh toán tiền mặt nếu không có dòng thanh toán tiền mặt!
+   - "QR": Khi hóa đơn ghi thanh toán bằng mã QR (ví dụ: "VietQRPay", "VietQR", "QRPay", "VNPay-QR", "TT QR", "Thanh toán QR"). CỰC KỲ LƯU Ý: KHÔNG nhầm mã QR in ở chân hóa đơn để "xuất hóa đơn điện tử" ("Quét QR để xuất hóa đơn", "cung cấp thông tin hóa đơn điện tử"), "tải app thành viên", hoặc "khảo sát/đánh giá" thành thanh toán QR!
+   - "TRANSFER": Khi ghi "TRANSFER", "+Thanh toán (TRANSFER)", "Chuyển khoản", "CK", "Bank Transfer", "Internet Banking", "Mobile Banking", "Napas 247".
+   - "CARD": Khi ghi thanh toán bằng thẻ ("Visa", "Mastercard", "JCB", "Napas", "ATM", "Quẹt thẻ", "Thẻ tín dụng", "Thẻ ghi nợ", "Credit", "Debit", "mPOS", "Apple Pay", "Google Pay", "Samsung Pay"). KHÔNG nhầm số thẻ bàn ("Bàn: Thẻ 3 - Thẻ"), mã máy bán hàng ("POS01") hay "Thẻ thành viên" thành thanh toán bằng thẻ!
+   - "E_WALLET": Khi ghi ví điện tử ("MoMo", "ZaloPay", "VNPay", "ShopeePay", "GrabPay", "Viettel Money", "ViettelPay", "Payoo", "Moca", "SmartPay", "Ví điện tử").
+   - "OTHER_NON_CASH": Phương thức không dùng tiền mặt khác (vd Voucher 100%, Trả sau/PayLater, Đổi điểm thưởng).
+   - "UNKNOWN": Khi hóa đơn KHÔNG ghi phương thức thanh toán nào (ví dụ phiếu tính tiền chỉ ghi "Tiền cần thanh toán" mà không ghi đã trả bằng tiền mặt hay QR/chuyển khoản). TUYỆT ĐỐI KHÔNG tự đoán là "CASH" nếu hóa đơn không ghi!
+8. Nếu không đọc được trường nào thì để null, KHÔNG bịa dữ liệu.
+9. Trả về JSON thuần, không bọc markdown fence, không thêm lời giải thích."""
 
     primary_model = (os.environ.get('GEMINI_MODEL') or GEMINI_MODEL or 'gemini-3.5-flash-lite').strip()
     fallback_model = (os.environ.get('GEMINI_FALLBACK_MODEL') or GEMINI_FALLBACK_MODEL or 'gemini-3.7-flash').strip()
@@ -402,6 +644,11 @@ def normalize_and_validate(raw: Dict[str, Any], categories: Optional[List[str]] 
     except Exception:
         conf = 0.85
 
+    payment_info = build_payment_method_info(
+        raw.get('payment_method'),
+        raw.get('payment_method_raw') or raw.get('payment_method_evidence'),
+    )
+
     return {
         'merchant': raw.get('merchant'),
         'total_amount': total_amount,
@@ -411,6 +658,7 @@ def normalize_and_validate(raw: Dict[str, Any], categories: Optional[List[str]] 
         'confidence': conf,
         'source': raw.get('source', 'gemini_vision'),
         'warnings': warnings,
+        **payment_info,
     }
 
 
@@ -467,6 +715,7 @@ def fallback_scan(image_bytes: Optional[bytes] = None, reason: str = "") -> Dict
                     }],
                     'confidence': 0.5,
                     'source': 'local_ocr',
+                    **build_payment_method_info('UNKNOWN'),
                     'warnings': [
                         '⚠️ Sử dụng OCR cục bộ (độ tin cậy thấp)',
                         'Vui lòng kiểm tra kỹ dữ liệu trước khi lưu',
@@ -530,6 +779,7 @@ def fallback_scan(image_bytes: Optional[bytes] = None, reason: str = "") -> Dict
         'confidence': 0.0,
         'source': 'fallback',
         'is_sample': True,
+        **build_payment_method_info('UNKNOWN'),
         'warnings': [
             '⚠️ ĐÂY LÀ DỮ LIỆU MẪU DEMO, KHÔNG PHẢI NỘI DUNG THẬT!',
             f'Lý do: {reason}',

@@ -9,6 +9,7 @@ from .simple_ocr import (
     scan_with_fallback,
     scan_receipt_simple,
     parse_receipt_text,
+    extract_payment_method,
     ocr_with_tesseract,
     ocr_with_api,
     ReceiptProcessingError,
@@ -16,12 +17,15 @@ from .simple_ocr import (
     DEFAULT_CATEGORIES,
 )
 
-# Import từ ocr_scanner (Gemini Vision SDK mới + chuẩn hóa danh mục)
+# Import từ ocr_scanner (Gemini Vision SDK mới + chuẩn hóa danh mục & phương thức thanh toán)
 from .ocr_scanner import (
     GEMINI_AVAILABLE,
     scan_receipt_gemini,
     normalize_and_validate,
     map_category_to_allowed,
+    build_payment_method_info,
+    VALID_PAYMENT_METHODS,
+    PAYMENT_METHOD_LABELS,
 )
 
 # Import từ easyocr_scanner (EasyOCR - optional)
@@ -41,6 +45,7 @@ __all__ = [
     'scan_with_fallback',
     'scan_receipt_simple',
     'parse_receipt_text',
+    'extract_payment_method',
     'ocr_with_tesseract',
     'ocr_with_api',
     'ReceiptProcessingError',
@@ -50,6 +55,9 @@ __all__ = [
     'scan_receipt_gemini',
     'normalize_and_validate',
     'map_category_to_allowed',
+    'build_payment_method_info',
+    'VALID_PAYMENT_METHODS',
+    'PAYMENT_METHOD_LABELS',
     'EASYOCR_AVAILABLE',
     'scan_receipt_easyocr',
     'get_ocr_reader',
