@@ -1142,3 +1142,146 @@ def scan_with_fallback(image_bytes: bytes, categories: Optional[List[str]] = Non
         error_msg += "4. Hoặc nhập thủ công bằng form bên dưới\n\n"
         error_msg += f"Chi tiết lỗi: {str(e)}"
         raise RuntimeError(error_msg)
+
+
+# =============================================================================
+# PHASE 2: TESSERACT CHỈ ĐỌC TỔNG TIỀN & SO SÁNH 2 NGUỒN
+# =============================================================================
+
+def tesseract_extract_total_only(image_bytes: bytes) -> Dict[str, Any]:
+    """
+    Dùng Tesseract CHỈ ĐỂ ĐỌC TỔNG TIỀN (không parse items).
+    Trả về: total_vnd, confidence, total_evidence (dòng chứa tổng tiền).
+    """
+    if not TESSERACT_AVAILABLE:
+        return {'total_vnd': None, 'confidence': 0.0, 'total_evidence': None, 'source': 'tesseract_unavailable'}
+
+    try:
+        # Thử 3 mức tiền xử lý: light -> balanced -> aggressive
+        modes = ['light', 'balanced', 'aggressive']
+        best_result = {'total_vnd': None, 'confidence': 0.0, 'total_evidence': None}
+
+        for mode in modes:
+            try:
+                img_processed = preprocess_image(BytesIO(image_bytes), mode=mode)
+                text, word_data = ocr_with_tesseract(img_processed)
+                if not text or not text.strip():
+                    continue
+
+                lines = text.split('\n')
+                total_amount, conf = extract_total_amount(lines, word_data)
+                
+                if total_amount > 0 and conf > best_result['confidence']:
+                    # Tìm dòng chứa tổng tiền để lưu làm evidence
+                    total_evidence = None
+                    for line in lines:
+                        norm = _strip_accents(line)
+                        if any(kw in norm for kw in STRONG_TOTAL_KEYWORDS + TOTAL_KEYWORDS):
+                            amounts = _extract_amounts_from_line(line, allow_negative=False)
+                            if amounts and total_amount in amounts:
+                                total_evidence = line.strip()[:200]
+                                break
+                    
+                    best_result = {
+                        'total_vnd': total_amount,
+                        'confidence': conf,
+                        'total_evidence': total_evidence,
+                        'source': f'tesseract_{mode}'
+                    }
+                    
+                    # Nếu đã đạt confidence cao, dừng sớm
+                    if conf >= 0.9:
+                        break
+            except Exception as e:
+                logger.warning(f"Tesseract {mode} failed: {e}")
+                continue
+
+        return best_result if best_result['total_vnd'] else {
+            'total_vnd': None, 'confidence': 0.0, 'total_evidence': None, 'source': 'tesseract_failed'
+        }
+
+    except Exception as e:
+        logger.error(f"Tesseract extract total error: {e}")
+        return {'total_vnd': None, 'confidence': 0.0, 'total_evidence': None, 'source': 'tesseract_error'}
+
+
+def compare_ocr_results(gemini_total: Optional[int], tesseract_total: Optional[int]) -> Dict[str, Any]:
+    """
+    So sánh 2 nguồn OCR (Gemini vs Tesseract) và trả về trạng thái.
+    
+    Returns:
+        {
+            'status': 'match' | 'mismatch' | 'single_source' | 'not_found',
+            'final_total': int hoặc None,
+            'gemini_total': int hoặc None,
+            'tesseract_total': int hoặc None,
+            'diff_percent': float hoặc None,
+            'message': str
+        }
+    """
+    has_gemini = gemini_total is not None and gemini_total > 0
+    has_tesseract = tesseract_total is not None and tesseract_total > 0
+
+    if not has_gemini and not has_tesseract:
+        return {
+            'status': 'not_found',
+            'final_total': None,
+            'gemini_total': None,
+            'tesseract_total': None,
+            'diff_percent': None,
+            'message': 'Không nguồn OCR nào đọc được tổng tiền. Vui lòng nhập thủ công.'
+        }
+
+    if has_gemini and not has_tesseract:
+        return {
+            'status': 'single_source',
+            'final_total': gemini_total,
+            'gemini_total': gemini_total,
+            'tesseract_total': None,
+            'diff_percent': None,
+            'message': 'Chỉ Gemini AI đọc được. Vui lòng kiểm tra kỹ trước khi lưu.'
+        }
+
+    if has_tesseract and not has_gemini:
+        return {
+            'status': 'single_source',
+            'final_total': tesseract_total,
+            'gemini_total': None,
+            'tesseract_total': tesseract_total,
+            'diff_percent': None,
+            'message': 'Chỉ Tesseract đọc được. Vui lòng kiểm tra kỹ trước khi lưu.'
+        }
+
+    # Cả 2 đều đọc được, so sánh
+    if gemini_total == tesseract_total:
+        return {
+            'status': 'match',
+            'final_total': gemini_total,
+            'gemini_total': gemini_total,
+            'tesseract_total': tesseract_total,
+            'diff_percent': 0.0,
+            'message': f'✓ Gemini và Tesseract đều đọc {gemini_total:,}đ. Tin cậy cao!'
+        }
+
+    # Lệch nhau
+    diff = abs(gemini_total - tesseract_total)
+    avg = (gemini_total + tesseract_total) / 2
+    diff_percent = (diff / avg * 100) if avg > 0 else 100.0
+
+    # Chọn final_total: ưu tiên Gemini nếu chênh lệch < 10%, còn không thì chọn số lớn hơn
+    if diff_percent < 10:
+        final_total = gemini_total  # Gemini thường chính xác hơn
+    else:
+        final_total = max(gemini_total, tesseract_total)
+
+    return {
+        'status': 'mismatch',
+        'final_total': final_total,
+        'gemini_total': gemini_total,
+        'tesseract_total': tesseract_total,
+        'diff_percent': round(diff_percent, 1),
+        'message': (
+            f'⚠️ Gemini đọc {gemini_total:,}đ, Tesseract đọc {tesseract_total:,}đ '
+            f'(lệch {diff_percent:.1f}%). Vui lòng kiểm tra kỹ!'
+        )
+    }

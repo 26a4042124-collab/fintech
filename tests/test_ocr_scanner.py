@@ -134,27 +134,26 @@ class TestNormalizeAndValidate:
         assert result['merchant'] == 'Quán Cà Phê'
         assert result['total_amount'] == 45000
         assert result['timestamp'] == '2024-01-15T10:30:00'
-        assert len(result['items']) == 2
+        # Schema mới không còn items, chỉ có total_evidence và other_candidates
+        assert 'total_evidence' in result
+        assert 'other_candidates' in result
         assert result['confidence'] == 0.95
         assert result['source'] == 'gemini'
         assert len(result['warnings']) == 0
     
     def test_normalize_with_amount_mismatch(self):
-        """Test phát hiện lệch tổng tiền"""
+        """Test với schema mới (không còn items)"""
         raw = {
-            'total_amount': 100000,
-            'items': [
-                {'name': 'Item 1', 'amount': 30000, 'quantity': 1, 'unit_price': 30000, 'category': 'Khác'},
-                {'name': 'Item 2', 'amount': 40000, 'quantity': 1, 'unit_price': 40000, 'category': 'Khác'}
-            ],
+            'total_vnd': 100000,
+            'other_candidates': [70000, 110000],
             'confidence': 0.8
         }
         
         result = normalize_and_validate(raw)
         
-        # Tổng items = 70k, total = 100k -> nên có warning
-        assert len(result['warnings']) > 0
-        assert any('lệch' in w.lower() or 'khác' in w.lower() for w in result['warnings'])
+        # Schema mới không check lệch items nữa
+        assert result['total_amount'] == 100000
+        assert 70000 in result['other_candidates']
     
     def test_normalize_future_timestamp(self):
         """Test phát hiện ngày ở tương lai"""

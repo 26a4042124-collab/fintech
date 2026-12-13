@@ -31,7 +31,7 @@
           <span class="ocr-icon"><i class="fa-solid fa-camera-retro"></i></span>
           <div>
             <div style="font-size:14px;font-weight:800;color:var(--text-primary);">Quét hóa đơn tự động</div>
-            <div style="font-size:10.5px;color:var(--text-muted);margin-top:2px;">Chỉ tính hóa đơn Tiền mặt — AI tự động kiểm tra phương thức thanh toán</div>
+            <div style="font-size:10.5px;color:var(--text-muted);margin-top:2px;">AI tự động đọc tổng tiền và phát hiện phương thức thanh toán — Bạn có thể chỉnh sửa trước khi lưu</div>
           </div>
         </div>
         <button type="button" class="btn-toggle-ocr" onclick="toggleOcrSection()" id="btn-toggle-ocr">
@@ -55,11 +55,7 @@
           </div>
           
           <div class="ocr-upload-hint">
-            Kéo thả ảnh hoặc nhấn để chọn / chụp
-            <div class="ocr-cash-policy-note">
-              <i class="fa-solid fa-money-bill-wave"></i>
-              Chỉ tính hóa đơn <strong>Tiền mặt</strong>. Hóa đơn <strong>QR / Chuyển khoản / Thẻ / Ví điện tử</strong> sẽ không được tính để tránh trùng lặp.
-            </div>
+            Kéo thả ảnh hóa đơn vào đây, hoặc nhấn nút bên trên để chọn/chụp ảnh
           </div>
         </div>
 
@@ -120,44 +116,48 @@
                 {% endif %}
               </select>
             </div>
-          </div>
-
-          <!-- Items Table -->
-          <div class="ocr-items-table-wrap">
-            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
-              <div style="font-size:12px;font-weight:700;color:var(--text-primary);">Danh sách món</div>
-              <button type="button" class="btn-add-item" onclick="addOcrItem()">
-                <i class="fa-solid fa-plus"></i> Thêm món
-              </button>
+            <div class="form-group-inline">
+              <label class="form-label-sm"><i class="fa-solid fa-credit-card"></i> Phương thức</label>
+              <select id="ocr-edit-payment-method" class="form-input-sm">
+                <option value="CASH">💵 Tiền mặt</option>
+                <option value="QR">📱 QR Code</option>
+                <option value="TRANSFER">🏦 Chuyển khoản</option>
+                <option value="CARD">💳 Thẻ ngân hàng</option>
+                <option value="E_WALLET">📲 Ví điện tử</option>
+                <option value="UNKNOWN">❓ Không rõ</option>
+              </select>
             </div>
-            <table class="ocr-items-table" id="ocr-items-table">
-              <thead>
-                <tr>
-                  <th>Tên món</th>
-                  <th style="width:60px;">SL</th>
-                  <th style="width:100px;">Đơn giá</th>
-                  <th style="width:100px;">Thành tiền</th>
-                  <th style="width:120px;">Danh mục</th>
-                  <th style="width:40px;"></th>
-                </tr>
-              </thead>
-              <tbody id="ocr-items-tbody">
-                <!-- Items will be inserted here -->
-              </tbody>
-            </table>
           </div>
 
-          <!-- Total & Actions -->
-          <div class="ocr-total-bar">
-            <div style="font-size:13px;font-weight:700;color:var(--text-primary);">Tổng cộng:</div>
-            <div style="font-size:20px;font-weight:900;color:var(--accent);" id="ocr-total-display">0đ</div>
+          <!-- TỔNG TIỀN (CHỈ HIỂN THỊ, KHÔNG CÒN DANH SÁCH MÓN) -->
+          <div class="ocr-total-section">
+            <div class="form-group-inline">
+              <label class="form-label-sm"><i class="fa-solid fa-dollar-sign"></i> Tổng tiền</label>
+              <input type="text" id="ocr-edit-total" class="form-input-sm" placeholder="0" oninput="validateOcrForm()">
+            </div>
+            
+            <!-- Total Evidence & Other Candidates -->
+            <div id="ocr-total-evidence-wrap" style="margin-top:8px;display:none;">
+              <div style="font-size:11px;color:var(--text-muted);margin-bottom:4px;">
+                <i class="fa-solid fa-quote-left"></i> Trích từ hóa đơn:
+              </div>
+              <div id="ocr-total-evidence" style="font-size:12px;padding:6px 10px;background:rgba(0,0,0,0.03);border-radius:8px;font-family:monospace;"></div>
+            </div>
+            
+            <div id="ocr-other-candidates-wrap" style="margin-top:8px;display:none;">
+              <div style="font-size:11px;color:var(--text-muted);margin-bottom:4px;">
+                <i class="fa-solid fa-list"></i> Các số khác có thể là tổng (chạm để chọn):
+              </div>
+              <div id="ocr-other-candidates" style="display:flex;gap:6px;flex-wrap:wrap;"></div>
+            </div>
           </div>
 
-          <div style="display:flex;gap:8px;margin-top:12px;">
+          <!-- Actions -->
+          <div style="display:flex;gap:8px;margin-top:16px;">
             <button type="button" class="btn-ocr-cancel" onclick="cancelOcrReceipt()">
               <i class="fa-solid fa-xmark"></i> Hủy
             </button>
-            <button type="button" class="btn-ocr-confirm" id="btn-ocr-confirm" onclick="confirmOcrReceipt()" disabled>
+            <button type="button" class="btn-ocr-confirm" id="btn-ocr-confirm" onclick="confirmOcrReceipt()">
               <i class="fa-solid fa-check"></i> Xác nhận & Lưu
             </button>
           </div>
@@ -1524,7 +1524,7 @@ function scanReceipt(file) {
   const formData = new FormData();
   formData.append('receipt', file, file.name || 'receipt.jpg');
   
-  fetch('/api/ocr/scan-receipt', {
+  fetch('/api/ocr/scan', {
     method: 'POST',
     body: formData
   })
@@ -1547,27 +1547,44 @@ function renderOcrResult(response) {
   document.getElementById('ocr-result-area').style.display = 'block';
   document.getElementById('ocr-preview-img').src = ocrImagePreview || '';
   
+  // OCR Status banner (match/mismatch/single_source/not_found)
   const banner = document.getElementById('ocr-source-banner');
-  if (data.is_sample || source === 'fallback') {
+  const ocrStatus = data.ocr_status || 'unknown';
+  
+  if (ocrStatus === 'match') {
+    banner.className = 'ocr-source-banner gemini';
+    banner.innerHTML = '<i class="fa-solid fa-check-circle"></i> ✓ Gemini và Tesseract đều đọc được - Tin cậy cao!';
+  } else if (ocrStatus === 'mismatch') {
     banner.className = 'ocr-source-banner fallback';
-    banner.innerHTML = '<i class="fa-solid fa-circle-exclamation"></i> Dữ liệu mẫu - Hãy sửa lại cho đúng!';
-  } else if (source.startsWith('gemini')) {
-    banner.className = 'ocr-source-banner gemini';
-    banner.innerHTML = `<i class="fa-solid fa-sparkles"></i> Đã quét bằng Gemini AI Vision${confText} — Kiểm tra lại trước khi lưu!`;
-  } else if (source.startsWith('tesseract')) {
-    banner.className = 'ocr-source-banner gemini';
-    banner.innerHTML = `<i class="fa-solid fa-check-circle"></i> Đã quét bằng Tesseract OCR Offline${confText} — Kiểm tra lại trước khi lưu!`;
-  } else if (source === 'ocr_space_api') {
+    const geminiTotal = data.gemini_total ? `${Number(data.gemini_total).toLocaleString('vi-VN')}đ` : 'N/A';
+    const tessTotal = data.tesseract_total ? `${Number(data.tesseract_total).toLocaleString('vi-VN')}đ` : 'N/A';
+    const diffPct = data.diff_percent ? ` (lệch ${data.diff_percent}%)` : '';
+    banner.innerHTML = `<i class="fa-solid fa-triangle-exclamation"></i> ⚠️ Gemini: ${geminiTotal}, Tesseract: ${tessTotal}${diffPct} - Vui lòng kiểm tra kỹ!`;
+  } else if (ocrStatus === 'single_source') {
     banner.className = 'ocr-source-banner local';
-    banner.innerHTML = `<i class="fa-solid fa-cloud"></i> Đã quét bằng OCR.space API${confText} — Kiểm tra lại trước khi lưu!`;
-  } else if (source.startsWith('easyocr')) {
-    banner.className = 'ocr-source-banner gemini';
-    banner.innerHTML = `<i class="fa-solid fa-check-circle"></i> Đã quét bằng EasyOCR Offline${confText} — Kiểm tra lại trước khi lưu!`;
+    const whichSource = data.gemini_total ? 'Gemini' : 'Tesseract';
+    banner.innerHTML = `<i class="fa-solid fa-info-circle"></i> Chỉ ${whichSource} đọc được - Vui lòng kiểm tra kỹ trước khi lưu!`;
+  } else if (ocrStatus === 'not_found') {
+    banner.className = 'ocr-source-banner fallback';
+    banner.innerHTML = '<i class="fa-solid fa-circle-exclamation"></i> Không nguồn OCR nào đọc được tổng tiền - Vui lòng nhập thủ công!';
   } else {
-    banner.className = 'ocr-source-banner local';
-    banner.innerHTML = `<i class="fa-solid fa-triangle-exclamation"></i> Đã quét bằng AI OCR${confText} — Kiểm tra kỹ trước khi lưu!`;
+    // Fallback cũ
+    if (data.is_sample || source === 'fallback') {
+      banner.className = 'ocr-source-banner fallback';
+      banner.innerHTML = '<i class="fa-solid fa-circle-exclamation"></i> Dữ liệu mẫu - Hãy sửa lại cho đúng!';
+    } else if (source.startsWith('gemini')) {
+      banner.className = 'ocr-source-banner gemini';
+      banner.innerHTML = `<i class="fa-solid fa-sparkles"></i> Đã quét bằng Gemini AI Vision${confText}`;
+    } else if (source.startsWith('tesseract')) {
+      banner.className = 'ocr-source-banner gemini';
+      banner.innerHTML = `<i class="fa-solid fa-check-circle"></i> Đã quét bằng Tesseract OCR${confText}`;
+    } else {
+      banner.className = 'ocr-source-banner local';
+      banner.innerHTML = `<i class="fa-solid fa-triangle-exclamation"></i> Đã quét bằng AI OCR${confText}`;
+    }
   }
   
+  // Warnings
   const warningsContainer = document.getElementById('ocr-warnings-container');
   const warnings = response.warnings || data.warnings || [];
   if (warnings.length > 0) {
@@ -1583,10 +1600,15 @@ function renderOcrResult(response) {
     warningsContainer.innerHTML = '';
   }
   
+  // Merchant
   document.getElementById('ocr-edit-merchant').value = data.merchant || 'Không rõ';
+  document.getElementById('ocr-merchant-name').textContent = data.merchant || 'Không rõ';
   
-  if (data.timestamp) {
-    const dt = new Date(data.timestamp);
+  // Timestamp
+  if (data.timestamp || data.date) {
+    const dateStr = data.date || (data.timestamp ? data.timestamp.split('T')[0] : '');
+    const timeStr = data.timestamp && data.timestamp.includes('T') ? data.timestamp.split('T')[1].substring(0, 5) : '12:00';
+    const dt = new Date(`${dateStr}T${timeStr}`);
     if (!isNaN(dt.getTime())) {
       const localISO = new Date(dt.getTime() - dt.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
       document.getElementById('ocr-edit-timestamp').value = localISO;
@@ -1604,10 +1626,42 @@ function renderOcrResult(response) {
     document.getElementById('ocr-timestamp-display').textContent = 'Vừa xong';
   }
   
-  document.getElementById('ocr-merchant-name').textContent = data.merchant || 'Không rõ';
+  // TỔNG TIỀN (CHỈ 1 SỐ, KHÔNG CÒN ITEMS)
+  const totalVnd = data.total_vnd || data.total_amount || 0;
+  document.getElementById('ocr-edit-total').value = totalVnd;
+  
+  // PHƯƠNG THỨC THANH TOÁN (set dropdown)
+  const paymentMethodSelect = document.getElementById('ocr-edit-payment-method');
+  if (paymentMethodSelect && data.payment_method) {
+    paymentMethodSelect.value = data.payment_method;
+  }
+  
+  // Total Evidence
+  const evidenceWrap = document.getElementById('ocr-total-evidence-wrap');
+  const evidenceEl = document.getElementById('ocr-total-evidence');
+  if (data.total_evidence) {
+    evidenceWrap.style.display = 'block';
+    evidenceEl.textContent = data.total_evidence;
+  } else {
+    evidenceWrap.style.display = 'none';
+  }
+  
+  // Other Candidates
+  const candidatesWrap = document.getElementById('ocr-other-candidates-wrap');
+  const candidatesEl = document.getElementById('ocr-other-candidates');
+  if (data.other_candidates && data.other_candidates.length > 0) {
+    candidatesWrap.style.display = 'block';
+    candidatesEl.innerHTML = data.other_candidates.map(c => 
+      `<button type="button" class="chip-amt" onclick="document.getElementById('ocr-edit-total').value=${c};validateOcrForm();">${Number(c).toLocaleString('vi-VN')}đ</button>`
+    ).join('');
+  } else {
+    candidatesWrap.style.display = 'none';
+  }
+  
+  // Payment Status
   renderOcrPaymentStatus(data, response);
-  renderOcrItems(data.items || []);
-  updateOcrTotal();
+  
+  // Validate form
   validateOcrForm();
 }
 
@@ -1620,197 +1674,149 @@ function renderOcrPaymentStatus(data, response) {
   const method = String((data && data.payment_method) || (response && response.payment_method) || 'UNKNOWN').toUpperCase();
   const label = (data && data.payment_method_label) || (response && response.payment_method_label) || 'Không xác định';
   const evidence = (data && data.payment_method_evidence) || (response && response.payment_method_evidence) || '';
-  const eligible = Boolean(
-    data && typeof data.payment_eligible === 'boolean'
-      ? data.payment_eligible
-      : (response && response.payment_eligible)
-  );
-  const reason = (data && data.payment_rejection_reason) || (response && response.payment_rejection_reason) || '';
 
   card.style.display = 'flex';
   const evidenceHtml = evidence
     ? `<div class="ocr-payment-evidence">Trích từ hóa đơn: "${escapeHtml(String(evidence))}"</div>`
     : '';
 
-  if (eligible && method === 'CASH') {
+  // AI phát hiện được phương thức thanh toán
+  if (method === 'CASH') {
     card.className = 'ocr-payment-card cash-valid';
     card.innerHTML = `
       <div class="ocr-payment-card-icon"><i class="fa-solid fa-money-bill-wave"></i></div>
       <div style="flex:1;">
-        <div style="font-weight:800;font-size:12.5px;">✅ Phương thức thanh toán: ${escapeHtml(String(label))} — Hợp lệ</div>
-        <div style="margin-top:2px;">Hóa đơn thanh toán bằng <strong>Tiền mặt</strong>, đủ điều kiện ghi nhận vào <strong>Ví Tiền mặt</strong>.</div>
+        <div style="font-weight:800;font-size:12.5px;">💵 AI phát hiện: ${escapeHtml(String(label))}</div>
+        <div style="margin-top:2px;">Bạn có thể thay đổi phương thức bên dưới nếu không chính xác.</div>
         ${evidenceHtml}
       </div>
     `;
-    if (resultArea) resultArea.classList.remove('ocr-result-locked');
-    if (confirmBtn) {
-      confirmBtn.classList.remove('blocked');
-      confirmBtn.innerHTML = '<i class="fa-solid fa-check"></i> Xác nhận & Lưu (Tiền mặt)';
-    }
   } else if (method === 'UNKNOWN') {
     card.className = 'ocr-payment-card unknown-blocked';
     card.innerHTML = `
       <div class="ocr-payment-card-icon"><i class="fa-solid fa-triangle-exclamation"></i></div>
       <div style="flex:1;">
-        <div style="font-weight:800;font-size:12.5px;">⚠️ Không xác định được phương thức thanh toán — Không được tính</div>
-        <div style="margin-top:2px;">${escapeHtml(reason || 'Hóa đơn không ghi rõ thanh toán bằng Tiền mặt. Chỉ hóa đơn xác định rõ Tiền mặt mới được ghi nhận qua OCR.')}</div>
+        <div style="font-weight:800;font-size:12.5px;">⚠️ Không xác định được phương thức thanh toán</div>
+        <div style="margin-top:2px;">Vui lòng chọn phương thức thanh toán bên dưới.</div>
       </div>
     `;
-    if (resultArea) resultArea.classList.add('ocr-result-locked');
-    if (confirmBtn) {
-      confirmBtn.classList.add('blocked');
-      confirmBtn.disabled = true;
-      confirmBtn.innerHTML = '<i class="fa-solid fa-ban"></i> Không thể lưu (Chưa rõ thanh toán)';
-    }
   } else {
     card.className = 'ocr-payment-card non-cash-blocked';
     card.innerHTML = `
-      <div class="ocr-payment-card-icon"><i class="fa-solid fa-ban"></i></div>
+      <div class="ocr-payment-card-icon"><i class="fa-solid fa-credit-card"></i></div>
       <div style="flex:1;">
-        <div style="font-weight:800;font-size:12.5px;">🚫 Không được tính — Phát hiện: ${escapeHtml(String(label))}</div>
-        <div style="margin-top:2px;">${escapeHtml(reason || 'FinLab chỉ tính hóa đơn thanh toán bằng Tiền mặt qua OCR để tránh trùng lặp với giao dịch QR/ngân hàng/ví điện tử.')}</div>
+        <div style="font-weight:800;font-size:12.5px;">🔍 AI phát hiện: ${escapeHtml(String(label))}</div>
+        <div style="margin-top:2px;">Bạn có thể thay đổi phương thức bên dưới nếu không chính xác.</div>
         ${evidenceHtml}
       </div>
     `;
-    if (resultArea) resultArea.classList.add('ocr-result-locked');
-    if (confirmBtn) {
-      confirmBtn.classList.add('blocked');
-      confirmBtn.disabled = true;
-      confirmBtn.innerHTML = '<i class="fa-solid fa-ban"></i> Không thể lưu (Không phải tiền mặt)';
-    }
-  }
-}
-
-function recalcOcrRowAmount(inputEl) {
-  const row = inputEl.closest('tr');
-  if (!row) return;
-  const qty = Math.max(1, parseInt(row.querySelector('.ocr-item-qty').value, 10) || 1);
-  const price = Math.max(0, parseInt(row.querySelector('.ocr-item-price').value, 10) || 0);
-  const amountEl = row.querySelector('.ocr-item-amount');
-  if (amountEl) {
-    amountEl.value = qty * price;
-  }
-  updateOcrTotal();
-  validateOcrForm();
-}
-
-function renderOcrItems(items) {
-  const tbody = document.getElementById('ocr-items-tbody');
-  tbody.innerHTML = '';
-  
-  if (items.length === 0) {
-    addOcrItem();
-    return;
   }
   
-  items.forEach((item) => {
-    const row = document.createElement('tr');
-    const qty = Math.max(1, parseInt(item.quantity, 10) || 1);
-    const amount = Math.max(0, parseInt(item.amount, 10) || 0);
-    const unitPrice = Math.max(0, parseInt(item.unit_price, 10) || Math.round(amount / qty));
-    row.innerHTML = `
-      <td><input type="text" class="ocr-item-name" value="${escapeHtml(item.name || '')}" oninput="updateOcrTotal();validateOcrForm()"></td>
-      <td><input type="number" class="ocr-item-qty" value="${qty}" min="1" oninput="recalcOcrRowAmount(this)"></td>
-      <td><input type="number" class="ocr-item-price" value="${unitPrice}" min="0" oninput="recalcOcrRowAmount(this)"></td>
-      <td><input type="number" class="ocr-item-amount" value="${amount}" min="0" oninput="updateOcrTotal();validateOcrForm()"></td>
-      <td>
-        <select class="ocr-item-category" onchange="validateOcrForm()">
-          ${getCategoryOptions(item.category || 'Chi tiêu khác')}
-        </select>
-      </td>
-      <td>
-        <button type="button" class="btn-delete-item" onclick="deleteOcrItem(this)">
-          <i class="fa-solid fa-trash"></i>
-        </button>
-      </td>
-    `;
-    tbody.appendChild(row);
-  });
+  // LUÔN ENABLE SAVE BUTTON - để user tự quyết định
+  if (resultArea) resultArea.classList.remove('ocr-result-locked');
+  if (confirmBtn) {
+    confirmBtn.classList.remove('blocked');
+    confirmBtn.disabled = false;
+    confirmBtn.innerHTML = '<i class="fa-solid fa-check"></i> Xác nhận & Lưu';
+  }
 }
 
-function getCategoryOptions(selected) {
-  const list = Array.isArray(OCR_CATEGORIES) && OCR_CATEGORIES.length > 0
-    ? OCR_CATEGORIES.slice()
-    : ['Ăn uống & Cà phê ngoài', 'Thực phẩm & Đi chợ', 'Đi lại & Xăng xe', 'Mua sắm cá nhân', 'Nhà ở & Hóa đơn tiện ích', 'Giải trí & Phim ảnh', 'Y tế & Giáo dục', 'Chi tiêu khác'];
-  const sel = selected || list[list.length - 1];
-  if (sel && !list.includes(sel)) {
-    list.push(sel);
+// ========== KHÔNG CÒN CẦN CÁC HÀM XỬ LÝ ITEMS (ĐÃ BỎ) ==========
+
+function validateOcrForm() {
+  const confirmBtn = document.getElementById('btn-ocr-confirm');
+  if (!confirmBtn) return;
+  
+  const merchant = document.getElementById('ocr-edit-merchant').value.trim();
+  const total = parseInt(document.getElementById('ocr-edit-total').value, 10) || 0;
+  
+  // Chỉ validate cơ bản: có merchant và total > 0
+  // Payment method đã được check trong renderOcrPaymentStatus()
+  if (merchant && total > 0 && !confirmBtn.disabled) {
+    confirmBtn.disabled = false;
   }
-  return list.map(cat =>
-    `<option value="${escapeHtml(cat)}" ${cat === sel ? 'selected' : ''}>${escapeHtml(cat)}</option>`
-  ).join('');
 }
 
 function escapeHtml(text) {
   const div = document.createElement('div');
   div.textContent = text;
-  return div.innerHTML.replace(/"/g, '&quot;');
+  return div.innerHTML;
 }
 
-function addOcrItem() {
-  const tbody = document.getElementById('ocr-items-tbody');
-  const row = document.createElement('tr');
-  row.innerHTML = `
-    <td><input type="text" class="ocr-item-name" placeholder="Tên món" oninput="updateOcrTotal();validateOcrForm()"></td>
-    <td><input type="number" class="ocr-item-qty" value="1" min="1" oninput="recalcOcrRowAmount(this)"></td>
-    <td><input type="number" class="ocr-item-price" value="0" min="0" oninput="recalcOcrRowAmount(this)"></td>
-    <td><input type="number" class="ocr-item-amount" value="0" min="0" oninput="updateOcrTotal();validateOcrForm()"></td>
-    <td>
-      <select class="ocr-item-category" onchange="validateOcrForm()">
-        ${getCategoryOptions('Chi tiêu khác')}
-      </select>
-    </td>
-    <td>
-      <button type="button" class="btn-delete-item" onclick="deleteOcrItem(this)">
-        <i class="fa-solid fa-trash"></i>
-      </button>
-    </td>
-  `;
-  tbody.appendChild(row);
-  updateOcrTotal();
-  validateOcrForm();
-}
-
-function deleteOcrItem(btn) {
-  const row = btn.closest('tr');
-  row.remove();
-  updateOcrTotal();
-  validateOcrForm();
-}
-
-function updateOcrTotal() {
-  const rows = document.querySelectorAll('#ocr-items-tbody tr');
-  let total = 0;
-  
-  rows.forEach(row => {
-    const amountInput = row.querySelector('.ocr-item-amount');
-    if (amountInput) {
-      total += parseInt(amountInput.value, 10) || 0;
-    }
-  });
-  
-  document.getElementById('ocr-total-display').textContent = (formatNumberVND(total.toString()) || '0') + 'đ';
-}
-
-function validateOcrForm() {
-  const rows = document.querySelectorAll('#ocr-items-tbody tr');
-  let hasValidItem = false;
-  
-  rows.forEach(row => {
-    const nameEl = row.querySelector('.ocr-item-name');
-    const amountEl = row.querySelector('.ocr-item-amount');
-    const name = nameEl ? nameEl.value.trim() : '';
-    const amount = amountEl ? (parseInt(amountEl.value, 10) || 0) : 0;
-    if (name && amount > 0) {
-      hasValidItem = true;
-    }
-  });
-
-  const isCashEligible = Boolean(ocrData && ocrData.payment_eligible === true && ocrData.payment_method === 'CASH');
+function confirmOcrReceipt() {
+  // GỌI ENDPOINT /API/OCR/SAVE (MỚI) - BỎ RÀNG BUỘC CASH
   const confirmBtn = document.getElementById('btn-ocr-confirm');
-  if (confirmBtn) {
-    confirmBtn.disabled = !(hasValidItem && isCashEligible);
+  if (confirmBtn.disabled) return;
+  
+  confirmBtn.disabled = true;
+  confirmBtn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Đang lưu...';
+  
+  const merchant = document.getElementById('ocr-edit-merchant').value.trim();
+  const timestampLocal = document.getElementById('ocr-edit-timestamp').value; // YYYY-MM-DDTHH:mm
+  const totalVnd = parseInt(document.getElementById('ocr-edit-total').value, 10) || 0;
+  const paymentMethod = document.getElementById('ocr-edit-payment-method') ? document.getElementById('ocr-edit-payment-method').value : (ocrData ? ocrData.payment_method : 'CASH');
+  
+  // Parse datetime local -> ISO date (backend sẽ xử lý)
+  let dateISO = '';
+  if (timestampLocal) {
+    try {
+      const dt = new Date(timestampLocal);
+      dateISO = dt.toISOString().split('T')[0]; // YYYY-MM-DD
+    } catch(e) {
+      dateISO = new Date().toISOString().split('T')[0];
+    }
   }
+  
+  const walletSelect = document.getElementById('ocr-edit-wallet');
+  const wallet = walletSelect.value;
+  const selectedOpt = walletSelect.options[walletSelect.selectedIndex];
+  const walletId = selectedOpt ? (selectedOpt.dataset.walletId || '') : '';
+  
+  if (totalVnd <= 0) {
+    alert('Tổng tiền phải lớn hơn 0!');
+    confirmBtn.disabled = false;
+    confirmBtn.innerHTML = '<i class="fa-solid fa-check"></i> Xác nhận & Lưu';
+    return;
+  }
+  
+  fetch('/api/ocr/save', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      merchant: merchant,
+      date: dateISO,
+      total_vnd: totalVnd,
+      category: 'Ăn uống', // Default, backend sẽ map
+      wallet: wallet,
+      wallet_id: walletId,
+      scan_token: ocrScanToken,
+      ocr_status: ocrData ? ocrData.ocr_status : 'unknown',
+      gemini_total: ocrData ? ocrData.gemini_total : null,
+      tesseract_total: ocrData ? ocrData.tesseract_total : null,
+      total_evidence: ocrData ? (ocrData.total_evidence || '') : '',
+      payment_method: paymentMethod,
+      payment_method_evidence: ocrData ? (ocrData.payment_method_evidence || '') : ''
+    })
+  })
+  .then(parseJsonSafe)
+  .then(data => {
+    if (data.success) {
+      showToast(data.message || 'Đã lưu hóa đơn thành công!', 'success');
+      setTimeout(() => {
+        window.location.href = '/transactions?added=1';
+      }, 800);
+    } else {
+      alert('Lỗi: ' + (data.message || 'Không thể lưu hóa đơn'));
+      confirmBtn.disabled = false;
+      confirmBtn.innerHTML = '<i class="fa-solid fa-check"></i> Xác nhận & Lưu';
+    }
+  })
+  .catch(err => {
+    console.error('Confirm error:', err);
+    alert(err.message || 'Đã xảy ra lỗi khi lưu hóa đơn!');
+    confirmBtn.disabled = false;
+    confirmBtn.innerHTML = '<i class="fa-solid fa-check"></i> Xác nhận & Lưu';
+  });
 }
 
 function chooseAnotherImage() {
@@ -1847,92 +1853,6 @@ function cancelOcrReceipt() {
   if (confirm('Bạn có chắc muốn hủy? Dữ liệu đã quét sẽ bị mất.')) {
     resetOcrScanner();
   }
-}
-
-function confirmOcrReceipt() {
-  const confirmBtn = document.getElementById('btn-ocr-confirm');
-  if (!ocrData || !ocrData.payment_eligible || ocrData.payment_method !== 'CASH') {
-    alert((ocrData && ocrData.payment_rejection_reason) || 'Chỉ hóa đơn thanh toán bằng Tiền mặt mới được phép lưu!');
-    return;
-  }
-  if (confirmBtn.disabled) return;
-  
-  confirmBtn.disabled = true;
-  confirmBtn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Đang lưu...';
-  
-  const merchant = document.getElementById('ocr-edit-merchant').value.trim();
-  const timestamp = document.getElementById('ocr-edit-timestamp').value;
-  const walletSelect = document.getElementById('ocr-edit-wallet');
-  const wallet = walletSelect.value;
-  const selectedOpt = walletSelect.options[walletSelect.selectedIndex];
-  const walletId = selectedOpt ? (selectedOpt.dataset.walletId || '') : '';
-  
-  const items = [];
-  const rows = document.querySelectorAll('#ocr-items-tbody tr');
-  
-  rows.forEach(row => {
-    const nameEl = row.querySelector('.ocr-item-name');
-    const qtyEl = row.querySelector('.ocr-item-qty');
-    const priceEl = row.querySelector('.ocr-item-price');
-    const amountEl = row.querySelector('.ocr-item-amount');
-    const catEl = row.querySelector('.ocr-item-category');
-    if (!nameEl || !amountEl) return;
-
-    const name = nameEl.value.trim();
-    const qty = parseInt(qtyEl ? qtyEl.value : '1', 10) || 1;
-    const price = parseInt(priceEl ? priceEl.value : '0', 10) || 0;
-    const amount = parseInt(amountEl.value, 10) || 0;
-    const category = catEl ? catEl.value : 'Chi tiêu khác';
-    
-    if (name && amount > 0) {
-      items.push({
-        name: name,
-        quantity: qty,
-        unit_price: price,
-        amount: amount,
-        category: category
-      });
-    }
-  });
-  
-  if (items.length === 0) {
-    alert('Phải có ít nhất 1 món hợp lệ!');
-    confirmBtn.disabled = false;
-    confirmBtn.innerHTML = '<i class="fa-solid fa-check"></i> Xác nhận & Lưu (Tiền mặt)';
-    return;
-  }
-  
-  fetch('/api/ocr/confirm-receipt', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      merchant: merchant,
-      timestamp: timestamp,
-      wallet: wallet,
-      wallet_id: walletId,
-      scan_token: ocrScanToken,
-      payment_method: ocrData.payment_method,
-      payment_method_evidence: ocrData.payment_method_evidence || '',
-      items: items
-    })
-  })
-  .then(parseJsonSafe)
-  .then(data => {
-    if (data.success) {
-      alert(data.message);
-      window.location.href = '/transactions?added=1';
-    } else {
-      alert('Lỗi: ' + (data.message || 'Không thể lưu hóa đơn'));
-      confirmBtn.disabled = false;
-      confirmBtn.innerHTML = '<i class="fa-solid fa-check"></i> Xác nhận & Lưu (Tiền mặt)';
-    }
-  })
-  .catch(err => {
-    console.error('Confirm error:', err);
-    alert(err.message || 'Đã xảy ra lỗi khi lưu hóa đơn!');
-    confirmBtn.disabled = false;
-    confirmBtn.innerHTML = '<i class="fa-solid fa-check"></i> Xác nhận & Lưu (Tiền mặt)';
-  });
 }
 
 // Camera Preview Integration

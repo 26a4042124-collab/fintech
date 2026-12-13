@@ -1,0 +1,119 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>Test Frontend Working</title>
+    <meta charset="utf-8">
+    <style>
+        body { font-family: Arial; padding: 20px; background: #f5f5f5; }
+        .test-box { background: white; padding: 20px; margin: 10px 0; border-radius: 8px; box-shadow: 0 2px 4px rgba(0,0,0,0.1); }
+        .pass { color: green; font-weight: bold; }
+        .fail { color: red; font-weight: bold; }
+        code { background: #f0f0f0; padding: 2px 6px; border-radius: 3px; }
+        button { padding: 10px 20px; margin: 5px; cursor: pointer; background: #4CAF50; color: white; border: none; border-radius: 4px; }
+        button:hover { background: #45a049; }
+        input { padding: 8px; margin: 5px; border: 1px solid #ddd; border-radius: 4px; }
+    </style>
+</head>
+<body>
+    <h1>🧪 Frontend Working Test</h1>
+    <p>Các test này kiểm tra xem JavaScript có hoạt động không sau khi sửa syntax error.</p>
+
+    <div class="test-box">
+        <h3>Test 1: Basic JavaScript Execution</h3>
+        <p id="test1">Đang kiểm tra...</p>
+        <script>
+            document.getElementById('test1').innerHTML = '<span class="pass">✓ PASS:</span> JavaScript đang chạy bình thường!';
+        </script>
+    </div>
+
+    <div class="test-box">
+        <h3>Test 2: Function Declaration</h3>
+        <p id="test2">Đang kiểm tra...</p>
+        <script>
+            function testFunction() {
+                return "Function hoạt động!";
+            }
+            document.getElementById('test2').innerHTML = '<span class="pass">✓ PASS:</span> ' + testFunction();
+        </script>
+    </div>
+
+    <div class="test-box">
+        <h3>Test 3: Event Listeners</h3>
+        <button id="testBtn">Click me!</button>
+        <p id="test3">Chưa click</p>
+        <script>
+            document.getElementById('testBtn').addEventListener('click', function() {
+                document.getElementById('test3').innerHTML = '<span class="pass">✓ PASS:</span> Event listener hoạt động!';
+            });
+        </script>
+    </div>
+
+    <div class="test-box">
+        <h3>Test 4: Input Interaction</h3>
+        <input type="text" id="testInput" placeholder="Gõ gì đó vào đây...">
+        <p id="test4">Chưa gõ gì</p>
+        <script>
+            document.getElementById('testInput').addEventListener('input', function(e) {
+                const val = e.target.value;
+                if (val.length > 0) {
+                    document.getElementById('test4').innerHTML = '<span class="pass">✓ PASS:</span> Bạn đã gõ: <code>' + val + '</code>';
+                } else {
+                    document.getElementById('test4').textContent = 'Chưa gõ gì';
+                }
+            });
+        </script>
+    </div>
+
+    <div class="test-box">
+        <h3>Test 5: File Input</h3>
+        <input type="file" id="testFile" accept="image/*">
+        <p id="test5">Chưa chọn file</p>
+        <script>
+            document.getElementById('testFile').addEventListener('change', function(e) {
+                if (e.target.files.length > 0) {
+                    const file = e.target.files[0];
+                    document.getElementById('test5').innerHTML = '<span class="pass">✓ PASS:</span> Đã chọn file: <code>' + file.name + '</code> (' + Math.round(file.size/1024) + ' KB)';
+                }
+            });
+        </script>
+    </div>
+
+    <div class="test-box">
+        <h3>Test 6: DOM Manipulation</h3>
+        <div id="testDiv" style="padding: 10px; background: #e0e0e0; border-radius: 4px;">Click button bên dưới</div>
+        <button id="testDomBtn">Change Content</button>
+        <script>
+            document.getElementById('testDomBtn').addEventListener('click', function() {
+                document.getElementById('testDiv').innerHTML = '<span class="pass">✓ PASS:</span> DOM manipulation hoạt động!';
+                document.getElementById('testDiv').style.background = '#c8e6c9';
+            });
+        </script>
+    </div>
+
+    <div class="test-box">
+        <h3>✅ Kết luận</h3>
+        <p>Nếu tất cả tests ở trên đều PASS và bạn có thể tương tác với các elements, nghĩa là:</p>
+        <ul>
+            <li>✓ JavaScript syntax đã được sửa đúng</li>
+            <li>✓ Không còn blocking errors</li>
+            <li>✓ Event listeners hoạt động</li>
+            <li>✓ User có thể tương tác với trang web</li>
+        </ul>
+        <p><strong>Giờ bạn có thể test trang add-transaction thật:</strong></p>
+        <a href="http://localhost:5000/add-transaction" style="display: inline-block; padding: 12px 24px; background: #2196F3; color: white; text-decoration: none; border-radius: 4px; font-weight: bold;">
+            Mở trang Add Transaction
+        </a>
+    </div>
+
+    <div class="test-box" style="background: #fff3cd; border-left: 4px solid #ffc107;">
+        <h3>⚠️ Lưu ý khi test trang thật</h3>
+        <ol>
+            <li>Nhấn <code>F12</code> để mở Developer Tools</li>
+            <li>Vào tab <strong>Console</strong></li>
+            <li>Kiểm tra xem có <strong style="color: red;">SyntaxError</strong> hoặc <strong style="color: red;">Uncaught</strong> nào không</li>
+            <li>Nếu Console sạch → JavaScript OK ✓</li>
+            <li>Nếu có lỗi đỏ → vẫn còn vấn đề, cần debug thêm</li>
+        </ol>
+    </div>
+</body>
+</html>

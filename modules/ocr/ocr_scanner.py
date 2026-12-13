@@ -444,42 +444,50 @@ def scan_receipt(image_bytes: bytes, categories: Optional[List[str]] = None) -> 
     categories = categories or DEFAULT_CATEGORIES
     clean_jpeg = preprocess_image(image_bytes)
 
-    prompt = f"""Bạn là chuyên gia AI bóc tách hóa đơn bán lẻ tại Việt Nam.
-Phân tích ảnh hóa đơn đính kèm và trả về DUY NHẤT một JSON hợp lệ theo schema sau:
+    prompt = f"""Bạn là hệ thống đọc hóa đơn bán lẻ tại Việt Nam. Chỉ làm MỘT việc:
+
+TÌM SỐ TIỀN CUỐI CÙNG KHÁCH PHẢI TRẢ trên hóa đơn trong ảnh.
+
+Quy tắc:
+
+1. Ưu tiên số nằm cạnh các nhãn: "TỔNG CỘNG", "TỔNG THANH TOÁN",
+   "TỔNG TIỀN", "PHẢI THU", "KHÁCH PHẢI TRẢ", "THÀNH TIỀN", "TOTAL", "AMOUNT DUE".
+
+2. Nếu có nhiều số, lấy số sau cùng đã tính giảm giá, VAT, phí phục vụ.
+   KHÔNG lấy: tiền khách đưa, tiền thối, tổng trước thuế, tiền giảm giá, điểm tích lũy.
+
+3. Định dạng Việt Nam: dấu chấm hoặc phẩy là ngăn cách hàng nghìn
+   (250.000 và 250,000 đều là 250000). Trả về số nguyên VND, không có ký hiệu.
+
+4. KHÔNG cộng các món để tự tính tổng. KHÔNG đoán. Nếu không chắc, để null.
+
+5. Phương thức thanh toán (CỰC KỲ QUAN TRỌNG - đọc kỹ khu vực ngay dưới Tổng tiền):
+   - "CASH": CHỈ chọn khi hóa đơn thể hiện rõ "Tiền mặt", "Cash", "Tiền khách đưa" + "Tiền thừa".
+     KHÔNG nhầm mã thu ngân "CASH2", "Cashier" thành thanh toán tiền mặt!
+   - "QR": "VietQRPay", "VietQR", "QRPay", "VNPay-QR", "Thanh toán QR".
+     LƯU Ý: KHÔNG nhầm QR xuất hóa đơn điện tử ("Quét QR để xuất hóa đơn") thành thanh toán QR!
+   - "TRANSFER": "TRANSFER", "Chuyển khoản", "CK", "Internet Banking", "Mobile Banking".
+   - "CARD": "Visa", "Mastercard", "JCB", "ATM", "Quẹt thẻ", "Apple Pay", "Google Pay".
+     KHÔNG nhầm số thẻ bàn ("Bàn: Thẻ 3"), mã POS ("POS01") thành thanh toán thẻ!
+   - "E_WALLET": "MoMo", "ZaloPay", "VNPay", "ShopeePay", "GrabPay", "Ví điện tử".
+   - "OTHER_NON_CASH": Voucher 100%, PayLater, Đổi điểm.
+   - "UNKNOWN": Hóa đơn KHÔNG ghi phương thức thanh toán nào. KHÔNG tự đoán là CASH!
+
+6. Chỉ trả về JSON hợp lệ, không thêm chữ nào khác:
 
 {{
-  "merchant": "Tên cửa hàng/thương hiệu (ví dụ: Highlands Coffee, Tiny Cafe, WinMart) hoặc null nếu không rõ",
-  "total_amount": 0,
-  "timestamp": "YYYY-MM-DDTHH:MM:SS hoặc null",
-  "category": "Chọn CHÍNH XÁC 1 giá trị trong danh sách: {', '.join(categories)}",
-  "payment_method": "CHỌN CHÍNH XÁC 1 trong: CASH, QR, TRANSFER, CARD, E_WALLET, OTHER_NON_CASH, UNKNOWN",
-  "payment_method_raw": "Trích NGUYÊN VĂN dòng phương thức thanh toán trên hóa đơn (ví dụ: '+ Tiền mặt VND 48 000', 'Cash 220,000', 'VietQRPay 16.000', '+Thanh toán (TRANSFER) 55,000 đ') hoặc null nếu hóa đơn không ghi",
-  "items": [
-    {{"name": "Tên món hàng/dịch vụ", "quantity": 1, "unit_price": 0, "amount": 0, "category": "Chọn trong danh sách trên"}}
-  ],
+  "merchant": "tên cửa hàng hoặc null",
+  "date": "YYYY-MM-DD hoặc null (hóa đơn VN thường DD/MM/YYYY hoặc DD-MM-YYYY)",
+  "total_vnd": 250000,
+  "total_evidence": "chép nguyên văn dòng chữ chứa số tổng (ví dụ: 'TỔNG CỘNG 250,000đ')",
+  "other_candidates": [280000, 230000],
   "confidence": 0.95,
-  "source": "gemini_vision"
+  "category": "Chọn 1 trong: {', '.join(categories)}",
+  "payment_method": "CASH | QR | TRANSFER | CARD | E_WALLET | OTHER_NON_CASH | UNKNOWN",
+  "payment_method_raw": "Trích nguyên văn dòng thanh toán (ví dụ: '+ Tiền mặt VND 48 000') hoặc null"
 }}
 
-QUY TẮC BẮT BUỘC:
-1. Tất cả số tiền là SỐ NGUYÊN VNĐ (ví dụ 45000, không dùng chuỗi "45.000").
-2. total_amount là TỔNG TIỀN THỰC TRẢ CUỐI CÙNG (sau khi trừ giảm giá/coupon/voucher nếu có).
-3. Nếu hóa đơn có mã giảm giá/coupon (ví dụ Phin Sữa Đá 45.000, Coupon -29.000, Tổng 16.000):
-   - Đặt amount của món hàng là số tiền thực trả sau giảm giá (16000) và ghi chú "(đã áp dụng giảm giá)" vào tên món, SAO CHO tổng các items bằng đúng total_amount.
-   - KHÔNG tạo item có số tiền âm và KHÔNG đưa SĐT, Pass Wifi, Số HĐ, Mã Check, Tiền thừa làm món hàng.
-4. Tên cửa hàng (merchant): chú ý một số hóa đơn iPOS Việt Nam in tên quán ở phần dưới sau tổng tiền (ví dụ "Tiny Cafe - 42 Ngõ 120 Trường Chinh" -> merchant là "Tiny Cafe").
-5. Ngày giờ theo ISO 8601 (YYYY-MM-DDTHH:MM:SS). Hóa đơn Việt Nam thường ghi DD/MM/YYYY hoặc DD-MM-YYYY (riêng Starbucks có thể ghi MM/DD/YYYY). Nếu chỉ có ngày thì dùng 12:00:00.
-6. category của hóa đơn và từng item PHẢI chọn CHÍNH XÁC một trong: {', '.join(categories)}.
-7. PHƯƠNG THỨC THANH TOÁN (CỰC KỲ QUAN TRỌNG — đọc kỹ khu vực ngay dưới Tổng tiền / Thanh toán):
-   - "CASH": CHỈ chọn khi hóa đơn thể hiện rõ trả bằng tiền mặt (ví dụ: "Tiền mặt", "+ Tiền mặt VND", "Cash", "Change back (Cash)", "Tiền khách đưa" kèm tiền trả lại bằng tiền mặt). KHÔNG nhầm tên/mã thu ngân như "Thu ngân: CASH2" hay "Cashier" thành thanh toán tiền mặt nếu không có dòng thanh toán tiền mặt!
-   - "QR": Khi hóa đơn ghi thanh toán bằng mã QR (ví dụ: "VietQRPay", "VietQR", "QRPay", "VNPay-QR", "TT QR", "Thanh toán QR"). CỰC KỲ LƯU Ý: KHÔNG nhầm mã QR in ở chân hóa đơn để "xuất hóa đơn điện tử" ("Quét QR để xuất hóa đơn", "cung cấp thông tin hóa đơn điện tử"), "tải app thành viên", hoặc "khảo sát/đánh giá" thành thanh toán QR!
-   - "TRANSFER": Khi ghi "TRANSFER", "+Thanh toán (TRANSFER)", "Chuyển khoản", "CK", "Bank Transfer", "Internet Banking", "Mobile Banking", "Napas 247".
-   - "CARD": Khi ghi thanh toán bằng thẻ ("Visa", "Mastercard", "JCB", "Napas", "ATM", "Quẹt thẻ", "Thẻ tín dụng", "Thẻ ghi nợ", "Credit", "Debit", "mPOS", "Apple Pay", "Google Pay", "Samsung Pay"). KHÔNG nhầm số thẻ bàn ("Bàn: Thẻ 3 - Thẻ"), mã máy bán hàng ("POS01") hay "Thẻ thành viên" thành thanh toán bằng thẻ!
-   - "E_WALLET": Khi ghi ví điện tử ("MoMo", "ZaloPay", "VNPay", "ShopeePay", "GrabPay", "Viettel Money", "ViettelPay", "Payoo", "Moca", "SmartPay", "Ví điện tử").
-   - "OTHER_NON_CASH": Phương thức không dùng tiền mặt khác (vd Voucher 100%, Trả sau/PayLater, Đổi điểm thưởng).
-   - "UNKNOWN": Khi hóa đơn KHÔNG ghi phương thức thanh toán nào (ví dụ phiếu tính tiền chỉ ghi "Tiền cần thanh toán" mà không ghi đã trả bằng tiền mặt hay QR/chuyển khoản). TUYỆT ĐỐI KHÔNG tự đoán là "CASH" nếu hóa đơn không ghi!
-8. Nếu không đọc được trường nào thì để null, KHÔNG bịa dữ liệu.
-9. Trả về JSON thuần, không bọc markdown fence, không thêm lời giải thích."""
+Lưu ý: Tên cửa hàng có thể in ở cuối hóa đơn (iPOS VN: "Tiny Cafe - 42 Ngõ 120 Trường Chinh")."""
 
     primary_model = (os.environ.get('GEMINI_MODEL') or GEMINI_MODEL or 'gemini-3.5-flash-lite').strip()
     fallback_model = (os.environ.get('GEMINI_FALLBACK_MODEL') or GEMINI_FALLBACK_MODEL or 'gemini-3.7-flash').strip()
@@ -563,22 +571,30 @@ QUY TẮC BẮT BUỘC:
 def normalize_and_validate(raw: Dict[str, Any], categories: Optional[List[str]] = None) -> Dict[str, Any]:
     """
     Chuẩn hóa và kiểm tra tính hợp lệ của dữ liệu từ Gemini Vision.
+    Schema mới: CHỈ ĐỌC TỔNG TIỀN, không còn items.
     """
     warnings = []
     allowed_categories = categories or DEFAULT_CATEGORIES
 
-    # Ép kiểu số tiền
+    # Ép kiểu số tiền (hỗ trợ cả total_amount và total_vnd)
     try:
-        total_amount = _parse_amount(raw.get('total_amount', 0))
+        raw_total = raw.get('total_vnd') or raw.get('total_amount', 0)
+        total_amount = _parse_amount(raw_total)
+        if total_amount == 0 and (raw_total is None or raw_total == 0):
+            warnings.append("Không đọc được tổng tiền, đặt về 0")
     except Exception:
         total_amount = 0
         warnings.append("Không đọc được tổng tiền, đặt về 0")
 
-    # Parse timestamp (xử lý an toàn cả chuỗi có 'Z' / timezone offset)
-    timestamp = raw.get('timestamp')
-    if timestamp:
+    # Parse timestamp (hỗ trợ cả date và timestamp)
+    date_str = raw.get('date') or raw.get('timestamp')
+    timestamp = None
+    if date_str:
         try:
-            dt = datetime.fromisoformat(str(timestamp).replace('Z', '+00:00'))
+            # Nếu chỉ có YYYY-MM-DD thì thêm 12:00:00
+            if re.match(r'^\d{4}-\d{2}-\d{2}$', str(date_str)):
+                date_str = f"{date_str}T12:00:00"
+            dt = datetime.fromisoformat(str(date_str).replace('Z', '+00:00'))
             dt_naive = dt.replace(tzinfo=None)
             if dt_naive > datetime.now():
                 warnings.append("Ngày giao dịch ở tương lai, vui lòng kiểm tra lại")
@@ -591,53 +607,17 @@ def normalize_and_validate(raw: Dict[str, Any], categories: Optional[List[str]] 
 
     receipt_category = map_category_to_allowed(raw.get('category'), allowed_categories)
 
-    # Chuẩn hóa items
-    items = []
-    items_sum = 0
-    for item in (raw.get('items') or []):
-        if not isinstance(item, dict):
-            continue
-        try:
-            qty = max(1, int(float(item.get('quantity') or 1)))
-            unit_price = _parse_amount(item.get('unit_price', 0))
-            amount = _parse_amount(item.get('amount', 0))
-            if amount <= 0 and unit_price > 0:
-                amount = unit_price * qty
-            elif unit_price <= 0 and amount > 0:
-                unit_price = amount // qty
-            if amount <= 0:
-                continue
-
-            item_cat = map_category_to_allowed(item.get('category') or receipt_category, allowed_categories)
-            items.append({
-                'name': str(item.get('name') or 'Không rõ').strip()[:80],
-                'quantity': qty,
-                'unit_price': unit_price,
-                'amount': amount,
-                'category': item_cat,
-            })
-            items_sum += amount
-        except Exception as e:
-            logger.warning(f"Bỏ qua item không hợp lệ: {e}")
-
-    # Nếu không có item hợp lệ nhưng có total_amount > 0, tạo 1 item tổng
-    if not items and total_amount > 0:
-        items.append({
-            'name': raw.get('merchant') or 'Tổng hóa đơn',
-            'quantity': 1,
-            'unit_price': total_amount,
-            'amount': total_amount,
-            'category': receipt_category,
-        })
-        items_sum = total_amount
-    elif total_amount == 0 and items_sum > 0:
-        total_amount = items_sum
-
-    # Kiểm tra lệch tổng
-    if items_sum > 0 and total_amount > 0:
-        diff_pct = abs(items_sum - total_amount) / total_amount * 100
-        if diff_pct > 5:
-            warnings.append(f"Tổng các món ({items_sum:,}đ) khác tổng hóa đơn ({total_amount:,}đ)")
+    # Lấy total_evidence và other_candidates
+    total_evidence = str(raw.get('total_evidence') or '').strip()[:200] or None
+    other_candidates = []
+    if isinstance(raw.get('other_candidates'), list):
+        for c in raw.get('other_candidates', []):
+            try:
+                val = _parse_amount(c)
+                if val > 0 and val != total_amount:
+                    other_candidates.append(val)
+            except Exception:
+                pass
 
     try:
         conf = max(0.0, min(1.0, float(raw.get('confidence', 0.85))))
@@ -654,7 +634,8 @@ def normalize_and_validate(raw: Dict[str, Any], categories: Optional[List[str]] 
         'total_amount': total_amount,
         'timestamp': timestamp,
         'category': receipt_category,
-        'items': items,
+        'total_evidence': total_evidence,
+        'other_candidates': other_candidates,
         'confidence': conf,
         'source': raw.get('source', 'gemini_vision'),
         'warnings': warnings,
