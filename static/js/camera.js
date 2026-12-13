@@ -122,7 +122,7 @@ async function captureFromCamera() {
 }
 
 /**
- * Gửi ảnh chụp Base64 đến /api/ocr/camera-capture và dùng chung pipeline hiển thị với add_transaction.html
+ * Gửi ảnh chụp Base64 đến /api/ocr/scan và dùng chung pipeline hiển thị với add_transaction.html
  */
 async function sendCameraBase64ToOcr(base64data) {
     const ocrBody = document.getElementById('ocr-body');
@@ -135,7 +135,7 @@ async function sendCameraBase64ToOcr(base64data) {
     document.getElementById('ocr-result-area').style.display = 'none';
 
     try {
-        const response = await fetch('/api/ocr/camera-capture', {
+        const response = await fetch('/api/ocr/scan', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ image: base64data })
@@ -205,7 +205,7 @@ async function processOcrImage(file, previewUrl) {
     formData.append('receipt', file, (file && file.name) || 'camera_capture.jpg');
 
     try {
-        const response = await fetch('/api/ocr/scan-receipt', {
+        const response = await fetch('/api/ocr/scan', {
             method: 'POST',
             body: formData
         });

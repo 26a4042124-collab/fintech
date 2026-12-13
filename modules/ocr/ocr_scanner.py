@@ -534,9 +534,10 @@ Lưu ý: Tên cửa hàng có thể in ở cuối hóa đơn (iPOS VN: "Tiny Caf
                     raise ValueError("JSON từ Gemini không phải object")
 
                 result['source'] = f'gemini_vision ({model_name})'
+                logged_total = result.get('total_vnd') or result.get('total_amount') or 0
                 logger.info(
                     f"Gemini Vision ({model_name}) thành công: {result.get('merchant', 'N/A')}, "
-                    f"{len(result.get('items', []))} món, tổng {result.get('total_amount', 0)}"
+                    f"tổng {logged_total}, phương thức {result.get('payment_method', 'UNKNOWN')}"
                 )
                 return result
             except Exception as e:

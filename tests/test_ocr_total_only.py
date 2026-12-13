@@ -245,5 +245,162 @@ class TestCompareOCRResults:
         assert result['final_total'] is None
 
 
+class TestOCREndpointsPhase2:
+    """Test tích hợp /api/ocr/scan và /api/ocr/save (chỉ chấp nhận tiền mặt)"""
+
+    def _login_client(self):
+        import app as app_module
+        app_module.app.config['TESTING'] = True
+        client = app_module.app.test_client()
+        res = client.post(
+            '/login',
+            data={'username': 'nguyen_van_a', 'password': 'password123'},
+            follow_redirects=True,
+        )
+        assert res.status_code == 200
+        return app_module, client
+
+    def test_scan_handles_none_timestamp_without_crash(self, monkeypatch):
+        """Regression: /api/ocr/scan không bị crash AttributeError khi Gemini trả timestamp=None"""
+        app_module, client = self._login_client()
+        monkeypatch.setattr(app_module, 'log_action', lambda *a, **kw: None)
+        monkeypatch.setattr(
+            app_module,
+            'scan_receipt_gemini',
+            lambda img, cats: {
+                'merchant': 'Highlands Coffee',
+                'total_amount': 55000,
+                'timestamp': None,
+                'category': 'Ăn uống & Cà phê ngoài',
+                'total_evidence': 'TONG CONG 55,000d',
+                'other_candidates': [60000],
+                'confidence': 0.92,
+                'payment_method': 'CASH',
+                'payment_method_label': 'Tiền mặt',
+                'payment_method_evidence': 'Tiền mặt 55,000đ',
+                'is_cash_payment': True,
+                'payment_eligible': True,
+                'payment_rejection_reason': None,
+                'warnings': [],
+            },
+        )
+        monkeypatch.setattr(
+            app_module,
+            'tesseract_extract_total_only',
+            lambda img, cats=None: {'total_vnd': 55000, 'confidence': 0.9, 'total_evidence': 'TONG CONG 55,000'},
+        )
+
+        img_bytes = create_test_image()
+        resp = client.post(
+            '/api/ocr/scan',
+            data={'receipt': (BytesIO(img_bytes), 'receipt.jpg')},
+            content_type='multipart/form-data',
+        )
+        assert resp.status_code == 200
+        body = resp.get_json()
+        assert body['ok'] is True
+        assert body['data']['date'] is None
+        assert body['data']['total_vnd'] == 55000
+        assert body['data']['ocr_status'] == 'match'
+        assert body['payment_eligible'] is True
+        assert body['scan_token']
+
+    def test_save_blocks_non_cash_and_tampered_client_method(self, monkeypatch):
+        """Server bắt buộc chặn hóa đơn QR/Chuyển khoản/Thẻ/Không rõ, kể cả khi client sửa payload thành CASH"""
+        app_module, client = self._login_client()
+        monkeypatch.setattr(app_module, 'log_action', lambda *a, **kw: None)
+
+        # 1. Server quét được QR
+        monkeypatch.setattr(
+            app_module,
+            'scan_receipt_gemini',
+            lambda img, cats: {
+                'merchant': 'Phuc Long',
+                'total_amount': 65000,
+                'timestamp': '2026-12-10T10:30:00',
+                'category': 'Ăn uống & Cà phê ngoài',
+                'total_evidence': 'TONG 65,000',
+                'other_candidates': [],
+                'confidence': 0.95,
+                'payment_method': 'QR',
+                'payment_method_label': 'QR Code',
+                'payment_method_evidence': 'VietQRPay 65,000',
+                'is_cash_payment': False,
+                'payment_eligible': False,
+                'payment_rejection_reason': 'Hóa đơn QR được đồng bộ qua Open Banking',
+                'warnings': [],
+            },
+        )
+        monkeypatch.setattr(
+            app_module,
+            'tesseract_extract_total_only',
+            lambda img, cats=None: {'total_vnd': None, 'confidence': 0.0, 'total_evidence': None},
+        )
+
+        scan_resp = client.post(
+            '/api/ocr/scan',
+            data={'receipt': (BytesIO(create_test_image()), 'qr_bill.jpg')},
+            content_type='multipart/form-data',
+        )
+        assert scan_resp.status_code == 200
+        scan_token = scan_resp.get_json()['scan_token']
+
+        # 2. Client cố tình giả mạo payment_method='CASH' vẫn phải bị chặn theo session server
+        save_resp = client.post(
+            '/api/ocr/save',
+            json={
+                'merchant': 'Phuc Long',
+                'date': '2026-12-10',
+                'total_vnd': '65.000',
+                'category': 'Ăn uống & Cà phê ngoài',
+                'scan_token': scan_token,
+                'payment_method': 'CASH',
+            },
+        )
+        assert save_resp.status_code == 400
+        save_body = save_resp.get_json()
+        assert save_body['success'] is False
+        assert save_body['code'] == 'NON_CASH_PAYMENT_NOT_ALLOWED'
+
+        # 3. Chặn phương thức UNKNOWN khi không có session draft
+        with client.session_transaction() as sess:
+            sess.pop('ocr_scan_draft', None)
+        unk_resp = client.post(
+            '/api/ocr/save',
+            json={
+                'merchant': 'Shop ABC',
+                'total_vnd': 50000,
+                'payment_method': 'UNKNOWN',
+            },
+        )
+        assert unk_resp.status_code == 400
+        assert unk_resp.get_json()['code'] == 'NON_CASH_PAYMENT_NOT_ALLOWED'
+
+    def test_scan_receipt_simple_no_keyerror_without_items(self, monkeypatch):
+        """Regression: scan_receipt_simple không bị KeyError 'items' khi Gemini trả schema mới với total=0"""
+        import modules.ocr.simple_ocr as so
+        monkeypatch.setenv('GEMINI_API_KEY', 'dummy')
+        monkeypatch.setattr(so, 'GEMINI_AVAILABLE', True)
+        monkeypatch.setattr(so, 'TESSERACT_AVAILABLE', False)
+        monkeypatch.setattr(
+            so,
+            'scan_receipt_gemini',
+            lambda img, cats: {
+                'merchant': 'Unknown Cafe',
+                'total_amount': 0,
+                'timestamp': None,
+                'category': 'Khác',
+                'confidence': 0.3,
+                'source': 'gemini_vision',
+                'warnings': [],
+            },
+        )
+        monkeypatch.setattr(so, 'ocr_with_api', lambda img: '')
+
+        result = so.scan_receipt_simple(create_test_image())
+        assert result['merchant'] == 'Unknown Cafe'
+        assert result['total_amount'] == 0
+
+
 if __name__ == '__main__':
     pytest.main([__file__, '-v'])

@@ -2624,42 +2624,58 @@ def api_ocr_scan():
         except Exception as e:
             app.logger.warning(f"Gemini scan failed: {e}")
         
-        # 2. GỌI TESSERACT song song (chỉ đọc tổng tiền)
-        tesseract_result = tesseract_extract_total_only(image_bytes)
-        
+        # 2. GỌI TESSERACT song song (chỉ đọc tổng tiền + metadata dự phòng)
+        tesseract_result = tesseract_extract_total_only(image_bytes, category_names)
+
         # 3. SO SÁNH 2 NGUỒN
         gemini_total = gemini_result.get('total_amount') if gemini_result else None
         tesseract_total = tesseract_result.get('total_vnd')
         comparison = compare_ocr_results(gemini_total, tesseract_total)
-        
-        # 4. TẠO BẢN NHÁP (không lưu DB)
+
+        # 4. CHUẨN HÓA NGÀY GIỜ & PHƯƠNG THỨC THANH TOÁN (an toàn khi timestamp=None)
+        raw_ts = (gemini_result or {}).get('timestamp') or tesseract_result.get('timestamp')
+        date_val = str(raw_ts).split('T')[0] if raw_ts else (tesseract_result.get('date') or None)
+
+        gem_pm = (gemini_result or {}).get('payment_method')
+        gem_pm_ev = (gemini_result or {}).get('payment_method_evidence') or (gemini_result or {}).get('payment_method_raw')
+        tess_pm = tesseract_result.get('payment_method')
+        tess_pm_ev = tesseract_result.get('payment_method_evidence')
+        if gem_pm and str(gem_pm).upper() != 'UNKNOWN':
+            payment_info = build_payment_method_info(gem_pm, gem_pm_ev)
+        elif tess_pm and str(tess_pm).upper() != 'UNKNOWN':
+            payment_info = build_payment_method_info(tess_pm, tess_pm_ev)
+        else:
+            payment_info = build_payment_method_info(gem_pm or tess_pm or 'UNKNOWN', gem_pm_ev or tess_pm_ev)
+
+        # 5. TẠO BẢN NHÁP (không lưu DB)
         draft = {
-            'merchant': (gemini_result or {}).get('merchant'),
-            'date': (gemini_result or {}).get('timestamp', '').split('T')[0] if gemini_result else None,
+            'merchant': (gemini_result or {}).get('merchant') or tesseract_result.get('merchant'),
+            'timestamp': raw_ts,
+            'date': date_val,
             'total_vnd': comparison['final_total'],
+            'total_amount': comparison['final_total'] or 0,
             'total_evidence': (gemini_result or {}).get('total_evidence') or tesseract_result.get('total_evidence'),
             'other_candidates': (gemini_result or {}).get('other_candidates', []),
-            'category': (gemini_result or {}).get('category'),
-            'confidence': (gemini_result or {}).get('confidence', 0.5),
-            
+            'category': (gemini_result or {}).get('category') or tesseract_result.get('category'),
+            'confidence': (
+                (gemini_result or {}).get('confidence', 0.5)
+                if gemini_result else tesseract_result.get('confidence', 0.0)
+            ),
+
             # Thông tin so sánh
             'ocr_status': comparison['status'],
             'gemini_total': comparison['gemini_total'],
             'tesseract_total': comparison['tesseract_total'],
             'diff_percent': comparison.get('diff_percent'),
             'comparison_message': comparison['message'],
-            
-            # Phương thức thanh toán
-            'payment_method': (gemini_result or {}).get('payment_method', 'UNKNOWN'),
-            'payment_method_label': (gemini_result or {}).get('payment_method_label', 'Không xác định'),
-            'payment_method_evidence': (gemini_result or {}).get('payment_method_evidence'),
-            'payment_eligible': (gemini_result or {}).get('payment_eligible', False),
-            'payment_rejection_reason': (gemini_result or {}).get('payment_rejection_reason'),
-            
+
+            # Phương thức thanh toán (đã chuẩn hóa & kiểm tra điều kiện tiền mặt)
+            **payment_info,
+
             'warnings': (gemini_result or {}).get('warnings', []),
         }
-        
-        # Lưu vào session để endpoint /save có thể dùng
+
+        # Lưu vào session để endpoint /save xác thực phía server
         scan_token = secrets.token_hex(16)
         session['ocr_scan_draft'] = {
             'token': scan_token,
@@ -2667,25 +2683,33 @@ def api_ocr_scan():
             'timestamp': time.time()
         }
         session.modified = True
-        
+
         # Ghi log
         log_action(
             actor=user.get('username', 'user'),
             action="Quét hóa đơn OCR (chỉ đọc tổng tiền)",
             target=draft.get('merchant') or 'Không rõ',
-            result="Success",
+            result="Success" if payment_info['payment_eligible'] else "Rejected",
             details=(
                 f"OCR Status: {comparison['status']}, "
                 f"Gemini: {gemini_total or 'N/A'}, Tesseract: {tesseract_total or 'N/A'}, "
-                f"Final: {comparison['final_total'] or 'N/A'}"
+                f"Final: {comparison['final_total'] or 'N/A'}, "
+                f"Thanh toán: {payment_info['payment_method_label']} "
+                f"({'Hợp lệ' if payment_info['payment_eligible'] else 'Không tính'})"
             ),
             ip=request.remote_addr or "127.0.0.1"
         )
-        
+
         return jsonify({
             "ok": True,
             "data": draft,
             "scan_token": scan_token,
+            "payment_method": payment_info['payment_method'],
+            "payment_method_label": payment_info['payment_method_label'],
+            "payment_method_evidence": payment_info.get('payment_method_evidence'),
+            "is_cash_payment": payment_info['is_cash_payment'],
+            "payment_eligible": payment_info['payment_eligible'],
+            "payment_rejection_reason": payment_info.get('payment_rejection_reason'),
         })
     
     except ReceiptProcessingError as e:
@@ -2701,78 +2725,136 @@ def api_ocr_scan():
 def api_ocr_save():
     """
     API LƯU hóa đơn sau khi user đã xác nhận/sửa.
+    CHỈ CHẤP NHẬN HÓA ĐƠN TIỀN MẶT (chống trùng lặp với Open Banking).
     CHỈ GHI 1 TRANSACTION DUY NHẤT (không còn loop items).
     """
     user = get_current_user() or session['user']
     user_id = user['id']
     data = request.get_json(silent=True) or {}
-    
+
     # Lấy dữ liệu từ client
     merchant = (data.get('merchant') or 'Không rõ').strip()[:80]
-    date_str = (data.get('date') or '').strip()
-    total_vnd = data.get('total_vnd')
+    timestamp_input = (data.get('timestamp') or data.get('date') or '').strip()
+    total_vnd = _parse_vnd_amount(data.get('total_vnd'), default=None)
     category_name = (data.get('category') or 'Chi tiêu khác').strip()
     wallet_name = (data.get('wallet') or 'Ví Tiền mặt').strip()
     wallet_id_req = (data.get('wallet_id') or '').strip()
     scan_token = (data.get('scan_token') or '').strip()
-    
+
     # Metadata OCR
     ocr_status = data.get('ocr_status', 'unknown')
     gemini_total = data.get('gemini_total')
     tesseract_total = data.get('tesseract_total')
     total_evidence = data.get('total_evidence')
-    payment_method = data.get('payment_method', 'CASH')
-    payment_evidence = data.get('payment_method_evidence')
-    
-    # Validate
-    try:
-        total_vnd = int(float(total_vnd or 0))
-    except (ValueError, TypeError):
+    req_payment_method = data.get('payment_method')
+    req_payment_evidence = data.get('payment_method_evidence') or data.get('payment_method_raw')
+
+    # Kiểm tra phương thức thanh toán phía server (CHỈ CHẤP NHẬN HÓA ĐƠN TIỀN MẶT)
+    scan_record = session.get('ocr_scan_draft')
+    if (
+        isinstance(scan_record, dict)
+        and isinstance(scan_record.get('draft'), dict)
+        and (not scan_token or scan_record.get('token') == scan_token)
+    ):
+        draft_data = scan_record['draft']
+        payment_info = build_payment_method_info(
+            draft_data.get('payment_method'),
+            draft_data.get('payment_method_evidence'),
+        )
+        # Nếu client gửi kèm phương thức không phải tiền mặt, cũng chặn ngay
+        if req_payment_method:
+            req_pay_info = build_payment_method_info(req_payment_method, req_payment_evidence)
+            if not req_pay_info['payment_eligible']:
+                payment_info = req_pay_info
+    elif req_payment_method:
+        payment_info = build_payment_method_info(req_payment_method, req_payment_evidence)
+    else:
+        payment_info = build_payment_method_info('UNKNOWN')
+
+    if not payment_info['payment_eligible']:
+        reject_msg = payment_info['payment_rejection_reason'] or (
+            "Chỉ hóa đơn thanh toán bằng Tiền mặt mới được tính qua OCR! "
+            "Hóa đơn QR / Chuyển khoản / Thẻ / Ví điện tử được đồng bộ tự động qua Open Banking để tránh trùng lặp."
+        )
+        log_action(
+            actor=user.get('username', 'user'),
+            action="Từ chối lưu hóa đơn OCR (Không phải tiền mặt)",
+            target=merchant,
+            result="Rejected",
+            details=f"Phương thức phát hiện: {payment_info['payment_method_label']} ({payment_info['payment_method']})",
+            ip=request.remote_addr or "127.0.0.1",
+        )
+        return jsonify({
+            "success": False,
+            "code": "NON_CASH_PAYMENT_NOT_ALLOWED",
+            "payment_method": payment_info['payment_method'],
+            "payment_method_label": payment_info['payment_method_label'],
+            "message": reject_msg,
+        }), 400
+
+    # Validate tổng tiền
+    if total_vnd is None:
         return jsonify({"success": False, "message": "Tổng tiền không hợp lệ!"}), 400
-    
+
     if total_vnd <= 0:
         return jsonify({"success": False, "message": "Tổng tiền phải lớn hơn 0!"}), 400
-    
-    # Build payment info (không còn ràng buộc chỉ CASH, tất cả phương thức đều được phép)
-    payment_info = build_payment_method_info(payment_method, payment_evidence)
-    
-    # Parse timestamp
-    if date_str:
+
+    # Parse timestamp (hỗ trợ cả YYYY-MM-DDTHH:MM, YYYY-MM-DDTHH:MM:SS và YYYY-MM-DD)
+    if timestamp_input:
         try:
-            if re.match(r'^\d{4}-\d{2}-\d{2}$', date_str):
-                date_str = f"{date_str}T12:00:00"
-            txn_datetime = datetime.fromisoformat(date_str.replace('Z', '+00:00')).replace(tzinfo=None)
+            ts_clean = timestamp_input
+            if re.match(r'^\d{4}-\d{2}-\d{2}$', ts_clean):
+                ts_clean = f"{ts_clean}T12:00:00"
+            txn_datetime = datetime.fromisoformat(ts_clean.replace('Z', '+00:00')).replace(tzinfo=None)
             txn_timestamp = txn_datetime.strftime('%Y-%m-%d %H:%M:%S')
         except Exception:
             txn_timestamp = time.strftime('%Y-%m-%d %H:%M:%S')
     else:
         txn_timestamp = time.strftime('%Y-%m-%d %H:%M:%S')
-    
+
     # Map category
     category_name = map_category_to_allowed(category_name, _get_ocr_expense_categories())
-    
+
     # Mã reference duy nhất
     receipt_ref = f"OCR.{int(time.time())}.{secrets.token_hex(2)}"
     now_iso = datetime.now().isoformat(timespec="seconds")
-    
+
     try:
         with session_scope() as db:
             db.execute(text("BEGIN IMMEDIATE"))
-            
-            # Tìm ví Tiền mặt
+
+            # Tìm ví Tiền mặt & chặn nếu cố chọn ví ngân hàng/ví điện tử
             user_wallets = db.query(Wallet).filter(
                 Wallet.user_id == user_id,
                 Wallet.connection_status != "ARCHIVED"
             ).all()
             cash_wallets = [w for w in user_wallets if w.wallet_type == "CASH"]
-            
-            target_wallet = None
+
+            requested_existing_wallet = None
             if wallet_id_req:
-                target_wallet = next((w for w in cash_wallets if w.id == wallet_id_req), None)
-            
-            if target_wallet is None and cash_wallets:
+                requested_existing_wallet = next((w for w in user_wallets if w.id == wallet_id_req), None)
+            req_norm = remove_accents(wallet_name).lower()
+            if requested_existing_wallet is None and req_norm:
+                requested_existing_wallet = next(
+                    (w for w in user_wallets if remove_accents(w.wallet_name).lower() == req_norm),
+                    None,
+                )
+            if requested_existing_wallet is not None and requested_existing_wallet.wallet_type != "CASH":
+                return jsonify({
+                    "success": False,
+                    "code": "CASH_WALLET_REQUIRED",
+                    "message": (
+                        f"Hóa đơn Tiền mặt OCR chỉ được ghi nhận vào Ví Tiền mặt, "
+                        f"không thể ghi vào ví '{requested_existing_wallet.wallet_name}'!"
+                    ),
+                }), 400
+
+            target_wallet = None
+            if requested_existing_wallet is not None and requested_existing_wallet.wallet_type == "CASH":
+                target_wallet = requested_existing_wallet
+            elif cash_wallets:
                 target_wallet = cash_wallets[0]
-            
+
             # Tự tạo ví Tiền mặt nếu chưa có
             if target_wallet is None:
                 target_wallet = Wallet(
@@ -2789,12 +2871,12 @@ def api_ocr_save():
                 )
                 db.add(target_wallet)
                 db.flush()
-            
+
             # Map category_id
             cat_rows = db.query(Category).all()
             cat_by_name = {c.category_name: c.id for c in cat_rows}
             cat_id = cat_by_name.get(category_name) or cat_by_name.get("Chi tiêu khác")
-            
+
             # TẠO 1 TRANSACTION DUY NHẤT (không còn loop items)
             txn_row = Transaction(
                 id=f"TXN_{int(time.time()*1000000)}_{secrets.token_hex(2)}",
@@ -2815,17 +2897,17 @@ def api_ocr_save():
                     "total_evidence": total_evidence,
                     "payment_method": payment_info['payment_method'],
                     "payment_method_label": payment_info['payment_method_label'],
-                    "payment_method_evidence": payment_evidence
+                    "payment_method_evidence": payment_info.get('payment_method_evidence')
                 }, ensure_ascii=False)
             )
             db.add(txn_row)
-            
+
             # Trừ số dư ví
             old_balance = int(target_wallet.current_balance or 0)
             new_balance = max(0, old_balance - int(total_vnd))
             target_wallet.current_balance = new_balance
             target_wallet.updated_at = now_iso
-            
+
             # Round-up nếu bật
             db_user_row = db.get(User, user_id)
             if db_user_row and db_user_row.round_up_enabled:
@@ -2835,7 +2917,10 @@ def api_ocr_save():
                 rem = int(total_vnd) % step
                 if rem > 0:
                     db_user_row.round_up_accumulated = int(db_user_row.round_up_accumulated or 0) + (step - rem)
-            
+
+            wallet_display = target_wallet.wallet_name
+            wallet_id_saved = target_wallet.id
+
             # Ghi audit log
             db.add(AuditLog(
                 id=f"AUD_{uuid.uuid4().hex[:16]}",
@@ -2846,29 +2931,48 @@ def api_ocr_save():
                 target=f"{merchant} - {receipt_ref}",
                 result="Success",
                 details=(
-                    f"Tổng {total_vnd:,}đ, Status: {ocr_status}, "
-                    f"Ví {target_wallet.wallet_name} ({old_balance:,}đ → {new_balance:,}đ)"
+                    f"Tổng {total_vnd:,}đ ({payment_info['payment_method_label']}), "
+                    f"Status: {ocr_status}, "
+                    f"Ví {wallet_display} ({old_balance:,}đ → {new_balance:,}đ)"
                 ),
                 ip=request.remote_addr or "127.0.0.1"
             ))
-        
-        # Làm mới session user
+
+        # Làm mới session user & đồng bộ cho Chatbot/Dashboard
         refreshed_user = get_user_by_id(user_id)
         if refreshed_user:
-            session['user'] = _compact_session_user(refreshed_user)
-        
-        # Xóa draft
+            session['user'] = _compact_session_user(sanitize_user(refreshed_user))
+            session.pop('user_wallets', None)
+
+        # Xóa draft & lưu last_ocr_receipt
         session.pop('ocr_scan_draft', None)
-        session.modified = True
-        
+        _save_last_ocr_to_session(
+            {
+                'merchant': merchant,
+                'timestamp': txn_timestamp[:16],
+                'total_amount': float(total_vnd),
+                'items': [{'name': 'Tổng hóa đơn', 'amount': float(total_vnd), 'category': category_name}],
+                'source': 'ocr_saved',
+                'payment_method': payment_info['payment_method'],
+                'payment_method_label': payment_info['payment_method_label'],
+            },
+            wallet=wallet_display,
+            status='saved',
+            ref_code=receipt_ref,
+        )
+
         return jsonify({
             "success": True,
-            "message": "Đã lưu hóa đơn thành công!",
+            "message": f"Đã lưu hóa đơn tiền mặt {merchant} ({total_vnd:,}đ) vào {wallet_display}!",
             "reference_code": receipt_ref,
-            "wallet": target_wallet.wallet_name,
-            "new_balance": new_balance
+            "wallet": wallet_display,
+            "wallet_id": wallet_id_saved,
+            "new_balance": new_balance,
+            "category": category_name,
+            "payment_method": payment_info['payment_method'],
+            "payment_method_label": payment_info['payment_method_label'],
         })
-    
+
     except Exception as e:
         app.logger.exception("Lỗi lưu hóa đơn OCR")
         return jsonify({

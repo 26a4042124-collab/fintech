@@ -1113,7 +1113,7 @@ def scan_receipt_simple(image_bytes: bytes, categories: Optional[List[str]] = No
     logger.info(
         f"✓ Best OCR result: {best_result['source']}, {best_result['merchant']}, "
         f"{best_result['total_amount']:,}đ, confidence={best_result['confidence']:.0%}, "
-        f"{len(best_result['items'])} món"
+        f"{len(best_result.get('items') or [])} món"
     )
     return best_result
 
@@ -1148,18 +1148,20 @@ def scan_with_fallback(image_bytes: bytes, categories: Optional[List[str]] = Non
 # PHASE 2: TESSERACT CHỈ ĐỌC TỔNG TIỀN & SO SÁNH 2 NGUỒN
 # =============================================================================
 
-def tesseract_extract_total_only(image_bytes: bytes) -> Dict[str, Any]:
+def tesseract_extract_total_only(image_bytes: bytes, categories: Optional[List[str]] = None) -> Dict[str, Any]:
     """
-    Dùng Tesseract CHỈ ĐỂ ĐỌC TỔNG TIỀN (không parse items).
-    Trả về: total_vnd, confidence, total_evidence (dòng chứa tổng tiền).
+    Dùng Tesseract CHỈ ĐỂ ĐỌC TỔNG TIỀN (không parse items), kèm metadata cơ bản
+    (merchant, timestamp/date, category, payment_method) làm dự phòng khi Gemini không khả dụng.
     """
     if not TESSERACT_AVAILABLE:
         return {'total_vnd': None, 'confidence': 0.0, 'total_evidence': None, 'source': 'tesseract_unavailable'}
 
+    allowed_categories = categories or DEFAULT_CATEGORIES
+
     try:
         # Thử 3 mức tiền xử lý: light -> balanced -> aggressive
         modes = ['light', 'balanced', 'aggressive']
-        best_result = {'total_vnd': None, 'confidence': 0.0, 'total_evidence': None}
+        best_result: Dict[str, Any] = {'total_vnd': None, 'confidence': 0.0, 'total_evidence': None}
 
         for mode in modes:
             try:
@@ -1168,9 +1170,9 @@ def tesseract_extract_total_only(image_bytes: bytes) -> Dict[str, Any]:
                 if not text or not text.strip():
                     continue
 
-                lines = text.split('\n')
+                lines = [ln.strip() for ln in text.split('\n') if ln.strip()]
                 total_amount, conf = extract_total_amount(lines, word_data)
-                
+
                 if total_amount > 0 and conf > best_result['confidence']:
                     # Tìm dòng chứa tổng tiền để lưu làm evidence
                     total_evidence = None
@@ -1181,14 +1183,24 @@ def tesseract_extract_total_only(image_bytes: bytes) -> Dict[str, Any]:
                             if amounts and total_amount in amounts:
                                 total_evidence = line.strip()[:200]
                                 break
-                    
+
+                    merchant, _ = extract_merchant_name(lines, word_data)
+                    timestamp_val, date_conf = extract_transaction_date(text)
+                    category_val = _categorize(text.upper(), allowed_categories)
+                    payment_info = extract_payment_method(lines)
+
                     best_result = {
                         'total_vnd': total_amount,
                         'confidence': conf,
                         'total_evidence': total_evidence,
-                        'source': f'tesseract_{mode}'
+                        'merchant': merchant if merchant and merchant != "Hóa đơn" else None,
+                        'timestamp': timestamp_val if date_conf >= 0.5 else None,
+                        'date': timestamp_val.split('T')[0] if (timestamp_val and date_conf >= 0.5) else None,
+                        'category': category_val,
+                        'source': f'tesseract_{mode}',
+                        **payment_info,
                     }
-                    
+
                     # Nếu đã đạt confidence cao, dừng sớm
                     if conf >= 0.9:
                         break
